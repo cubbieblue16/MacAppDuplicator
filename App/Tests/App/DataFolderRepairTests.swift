@@ -369,6 +369,17 @@ final class DataFolderRepairTests: XCTestCase {
         XCTAssertNil(DataFolderRepairPolicy.offerMessage(for: off, draft: otherFolder, eraseMessage: "refused", home: home))
     }
 
+    func testDiagnosticsPointsToTheRepairOnlyWhereItIsOffered() async throws {
+        let record = try await createRenamed(eraseOnQuit: true)
+        let text = HelperEditorPolicy.eraseText(for: record.config, home: home, canRepair: DataFolderRepairPolicy.isOffered(for: record, home: home))
+        XCTAssertTrue(text.hasSuffix("To repair this, choose Repair… under Erase on quit in the editor."), text)
+
+        var foreign = record
+        foreign.provenance = .foreign(reason: "test")
+        XCTAssertFalse(DataFolderRepairPolicy.isOffered(for: foreign, home: home))
+        XCTAssertFalse(HelperEditorPolicy.eraseText(for: record.config, home: home).contains("Repair"))
+    }
+
     func testTheConfirmationNamesTheFolderTheOldIdentifierAndEraseOnQuit() async throws {
         let record = try await createRenamed()
         let offered = await state.dataFolderRepair(for: record)
