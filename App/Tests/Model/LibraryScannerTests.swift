@@ -33,6 +33,13 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertEqual(record.name, "Target Work")
     }
 
+    func testScanFindsAShortcutWhoseExtensionIsInAnotherCase() throws {
+        let bundle = try writeShortcutBundle(named: "Target Work", in: root, config: makeConfig())
+        try FileManager.default.moveItem(at: bundle, to: root.appending(path: "Target Work.APP"))
+
+        XCTAssertEqual(LibraryScanner().scan(folders: [root]).records.map(\.bundleURL.lastPathComponent), ["Target Work.APP"])
+    }
+
     func testMissingTargetAndMissingIcon() throws {
         let config = makeConfig(targetPath: root.appending(path: "Gone.app").path)
         try writeShortcutBundle(named: "Target Work", in: root, config: config, withIcon: false)

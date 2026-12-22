@@ -49,7 +49,7 @@ struct LibraryScanner: Sendable {
                 result.skipped.append(folder)
                 continue
             }
-            for entry in entries where entry.pathExtension == "app" {
+            for entry in entries where entry.pathExtension.lowercased() == "app" {
                 do {
                     result.records.append(try Self.record(forBundleAt: entry, fileManager: fileManager, trust: trust))
                 } catch ScanError.damagedConfig {
