@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Tests for the Phase 7 release scripts in Tools/. Usage: Tools/tests/release-scripts.sh
-# Runs only bash -n, --help, usage errors, --dry-run, the missing-keychain-profile path and one real hdiutil create from
-# a fake .app. Never submits anything to Apple, never staples, never pushes, never calls the real gh, and never touches
-# ~/Applications, /Applications or the installed app. Everything it writes lives in one mktemp -d folder that is removed
-# on exit (a disk image it mounted is detached first). Prints "ok <n> <check>" per check and "PASS <n> checks" at the
-# end; stops with "FAIL <n> <check>" and exit 1 at the first failure.
+# Runs bash -n, --help, usage errors, --dry-run, the missing-keychain-profile path, every refusal against stand-in tools,
+# and real hdiutil disk images of fake apps. When Tools/build-app.sh has put Sparkle in .build, make-appcast.sh also runs
+# the real generate_appcast. Feeds are signed with throwaway key files made for the run and never printed: no keychain.
+# Never uses the network, never submits anything to Apple, never staples, never pushes, never calls the real gh, and
+# never touches ~/Applications, /Applications or the installed app. Everything it writes lives in one mktemp -d folder
+# that is removed on exit (a disk image it mounted is detached first; so is generate_appcast's cache folder if the run
+# created it). Prints "ok <n> <check>" per check and "PASS <n> checks" at the end; stops with "FAIL <n> <check>" and
+# exit 1 at the first failure.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." >/dev/null && pwd)"
@@ -13,10 +16,15 @@ cd "$REPO"
 TMPROOT="${TMPDIR:-/tmp}"
 T="$(mktemp -d "${TMPROOT%/}/mad-release-scripts.XXXXXX")"
 MNT=""
+# Set only when this run is the one that creates generate_appcast's cache folder.
+SPARKLE_CACHE=""
 
 cleanup() {
     if [ -n "$MNT" ]; then
         hdiutil detach "$MNT" -quiet >/dev/null 2>&1 || hdiutil detach "$MNT" -force -quiet >/dev/null 2>&1 || true
+    fi
+    if [ -n "$SPARKLE_CACHE" ]; then
+        rm -rf "$SPARKLE_CACHE" || true
     fi
     rm -rf "$T" || true
 }
@@ -254,53 +262,223 @@ has err "--allow-dirty" "release.sh names the override"
 rm -f "$T/rel/dirty-file"
 expect_exit 0 "release.sh accepts a clean tree" env PATH="$TRAP_PATH" "$T/rel/Tools/release.sh" --identity "$TEST_ID" --dry-run
 has out "release: macOS App Duplicator 9.8.7 (42)" "release.sh reads both version keys"
+# --- Task 8: verify-appcast.swift ---
+# Throwaway keys made here and feeds written by hand. The private key files stay in $T and are never printed.
+cat > "$T/ed.swift" <<'SWIFT'
+import CryptoKit
+import Foundation
+
+let arguments = Array(CommandLine.arguments.dropFirst())
+switch arguments[0] {
+case "new":
+    let key = Curve25519.Signing.PrivateKey()
+    let secret = Data(key.rawRepresentation.base64EncodedString().utf8)
+    guard FileManager.default.createFile(atPath: arguments[1], contents: secret, attributes: [.posixPermissions: 0o600])
+    else { exit(1) }
+    try Data(key.publicKey.rawRepresentation.base64EncodedString().utf8).write(to: URL(fileURLWithPath: arguments[2]))
+case "sign":
+    let seed = Data(base64Encoded: try String(contentsOfFile: arguments[1], encoding: .utf8))!
+    let key = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
+    print(try key.signature(for: Data(contentsOf: URL(fileURLWithPath: arguments[2]))).base64EncodedString())
+default:
+    exit(64)
+}
+SWIFT
+expect_exit 0 "the test signing helper compiles" xcrun swiftc -o "$T/ed" "$T/ed.swift"
+expect_exit 0 "verify-appcast.swift compiles" xcrun swiftc -o "$T/verify" Tools/verify-appcast.swift
+"$T/ed" new "$T/key" "$T/key.pub"
+"$T/ed" new "$T/other-key" "$T/other-key.pub"
+PUB="$(cat "$T/key.pub")"
+OTHER_PUB="$(cat "$T/other-key.pub")"
+DOWNLOADS="https://github.com/cubbieblue16/MacAppDuplicator/releases/download"
+FEED_URL="https://github.com/cubbieblue16/MacAppDuplicator/releases/latest/download/appcast.xml"
+URL="$DOWNLOADS/v9.9.9/dummy.dmg"
+OLD_URL="$DOWNLOADS/v9.9.8/old.dmg"
+LEN="$(wc -c < "$T/dummy.dmg" | tr -d ' ')"
+SIG="$("$T/ed" sign "$T/key" "$T/dummy.dmg")"
+OTHER_SIG="$("$T/ed" sign "$T/other-key" "$T/dummy.dmg")"
+
+# item <build> <version> <url> <length> <signature>: one feed item; an empty build or signature is left out.
+item() {
+    local build="" sig=""
+    [ -z "$1" ] || build="<sparkle:version>$1</sparkle:version>"
+    [ -z "$5" ] || sig=" sparkle:edSignature=\"$5\""
+    printf '<item><title>%s</title>%s<sparkle:shortVersionString>%s</sparkle:shortVersionString><enclosure url="%s" length="%s" type="application/octet-stream"%s/></item>' \
+        "$2" "$build" "$2" "$3" "$4" "$sig"
+}
+
+# feed <name> <items>: writes $T/feeds/<name>/appcast.xml, the items on one line, and sets FEED to it.
+feed() {
+    mkdir -p "$T/feeds/$1"
+    FEED="$T/feeds/$1/appcast.xml"
+    printf '<?xml version="1.0" encoding="utf-8"?>\n<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>%s</channel></rss>\n' "$2" > "$FEED"
+}
+
+GOOD="$(item 42 9.9.9 "$URL" "$LEN" "$SIG")"
+OLD="$(item 41 9.9.8 "$OLD_URL" 7 "$SIG")"
+NEXT="$(item 43 9.9.10 "$DOWNLOADS/v9.9.10/next.dmg" 7 "$SIG")"
+feed good "$GOOD$OLD"
+GOOD_FEED="$FEED"
+feed previous "$OLD"
+PREVIOUS_FEED="$FEED"
+feed same "$(item 42 9.9.8 "$OLD_URL" 7 "$SIG")"
+SAME_FEED="$FEED"
+feed next "$NEXT"
+NEXT_FEED="$FEED"
+feed newer "$NEXT$GOOD"
+NEWER_FEED="$FEED"
+feed empty ""
+EMPTY_FEED="$FEED"
+feed unsigned "$(item 42 9.9.9 "$URL" "$LEN" "")$OLD"
+UNSIGNED_FEED="$FEED"
+feed other-key "$(item 42 9.9.9 "$URL" "$LEN" "$OTHER_SIG")$OLD"
+OTHER_KEY_FEED="$FEED"
+feed length "$(item 42 9.9.9 "$URL" "$((LEN + 1))" "$SIG")$OLD"
+LENGTH_FEED="$FEED"
+feed other-tag "$(item 42 9.9.9 "$DOWNLOADS/v9.9.8/dummy.dmg" "$LEN" "$SIG")$OLD"
+TAG_FEED="$FEED"
+
+# verify_args <appcast> [more options]: the verifier with the right values for $GOOD_FEED.
+verify_args() {
+    local appcast="$1"
+    shift
+    "$T/verify" --appcast "$appcast" --dmg "$T/dummy.dmg" --public-key "$PUB" --version 9.9.9 --build 42 --url "$URL" "$@"
+}
+
+# verify_fails <name> <error text> <appcast> [more options]
+verify_fails() {
+    local name="$1" text="$2"
+    shift 2
+    expect_exit 1 "verify-appcast refuses $name" verify_args "$@"
+    has err "$text" "$name: the error names the check"
+    lacks out "appcast: ok" "$name: no ok line"
+}
+
+expect_exit 0 "verify-appcast accepts a good feed" verify_args "$GOOD_FEED"
+if [ "$(cat "$T/out")" = "appcast: ok 9.9.9 (42)" ]; then ok "it prints one line"; else fail "it prints one line"; fi
+expect_exit 0 "verify-appcast runs as a script" xcrun swift Tools/verify-appcast.swift --appcast "$GOOD_FEED" --dmg "$T/dummy.dmg" --public-key "$PUB" --version 9.9.9 --build 42 --url "$URL"
+expect_exit 0 "verify-appcast accepts a build higher than the previous feed's" verify_args "$GOOD_FEED" --previous "$PREVIOUS_FEED"
+feed attributes "<item><title>9.9.9</title><enclosure url=\"$URL\" sparkle:version=\"42\" sparkle:shortVersionString=\"9.9.9\" length=\"$LEN\" sparkle:edSignature=\"$SIG\"/></item>"
+expect_exit 0 "verify-appcast reads versions written as enclosure attributes" verify_args "$FEED"
+
+verify_fails "an unsigned item" "no sparkle:edSignature" "$UNSIGNED_FEED"
+verify_fails "a signature by another key" "does not verify" "$OTHER_KEY_FEED"
+expect_exit 1 "verify-appcast refuses a signature that is not the app's key's" "$T/verify" --appcast "$GOOD_FEED" --dmg "$T/dummy.dmg" --public-key "$OTHER_PUB" --version 9.9.9 --build 42 --url "$URL"
+has err "does not verify" "another public key: the error names the check"
+printf 'not a real disk imagE\n' > "$T/changed.dmg"
+expect_exit 1 "verify-appcast refuses a DMG changed after signing" "$T/verify" --appcast "$GOOD_FEED" --dmg "$T/changed.dmg" --public-key "$PUB" --version 9.9.9 --build 42 --url "$URL"
+has err "does not verify" "a changed DMG: the error names the check"
+verify_fails "a wrong length" "the item's length is" "$LENGTH_FEED"
+verify_fails "another tag's download URL" "the item's enclosure URL is" "$TAG_FEED"
+feed version "$(item 42 9.9.8 "$URL" "$LEN" "$SIG")"
+verify_fails "another version" "the item's version is \"9.9.8\"" "$FEED"
+verify_fails "a feed without this build" "0 items with build 42" "$PREVIOUS_FEED"
+verify_fails "a feed with a higher build" "higher than 42" "$NEWER_FEED"
+feed twice "$GOOD$GOOD"
+verify_fails "two items with this build" "2 items with build 42" "$FEED"
+feed no-build "$(item "" 9.9.9 "$URL" "$LEN" "$SIG")"
+verify_fails "an item without a build number" "no readable build number" "$FEED"
+feed dotted-build "$(item 4.1 9.9.9 "$URL" "$LEN" "$SIG")"
+verify_fails "a build number that is not a number" "no readable build number" "$FEED"
+verify_fails "a build that the previous feed already has" "not higher than build 42" "$GOOD_FEED" --previous "$SAME_FEED"
+verify_fails "a build lower than the previous feed's" "not higher than build 43" "$GOOD_FEED" --previous "$NEXT_FEED"
+verify_fails "a feed with no items" "has no items" "$EMPTY_FEED"
+printf 'not xml\n' > "$T/text.xml"
+verify_fails "a previous feed that is not XML" "the previous feed is not readable XML" "$GOOD_FEED" --previous "$T/text.xml"
+verify_fails "a feed that is not XML" "the feed is not readable XML" "$T/text.xml"
+printf '<html><item/></html>\n' > "$T/page.xml"
+verify_fails "a page that is not a feed" "the feed is not an RSS feed" "$T/page.xml"
+
+BAD_N=0
+for bad in \
+    "https://example.com/releases/download/v9.9.8/old.dmg" \
+    "http://github.com/cubbieblue16/MacAppDuplicator/releases/download/v9.9.8/old.dmg" \
+    "$DOWNLOADS/../../../../other/repo/old.dmg" \
+    "$DOWNLOADS/%2E%2E/%2E%2E/old.dmg" \
+    "$OLD_URL?x=1"; do
+    BAD_N=$((BAD_N + 1))
+    feed "bad-url-$BAD_N" "$GOOD$(item 41 9.9.8 "$bad" 7 "$SIG")"
+    verify_fails "an enclosure URL that is $bad" "an enclosure URL is not under" "$FEED"
+done
+feed delta "<item><title>9.9.9</title><sparkle:version>42</sparkle:version><sparkle:shortVersionString>9.9.9</sparkle:shortVersionString><enclosure url=\"$URL\" length=\"$LEN\" sparkle:edSignature=\"$SIG\"/><sparkle:deltas><enclosure url=\"https://example.com/a.delta\"/></sparkle:deltas></item>"
+verify_fails "a delta hosted elsewhere" "an enclosure URL is not under" "$FEED"
+
+expect_exit 0 "verify-appcast --help exits 0" "$T/verify" --help
+has out "Usage: xcrun swift Tools/verify-appcast.swift" "verify-appcast --help prints the usage"
+expect_exit 64 "verify-appcast without arguments exits 64" "$T/verify"
+expect_exit 64 "verify-appcast rejects an unknown argument" verify_args "$GOOD_FEED" --bogus x
+expect_exit 64 "verify-appcast rejects an option given twice" verify_args "$GOOD_FEED" --build 42
+expect_exit 64 "verify-appcast rejects an option without a value" verify_args "$GOOD_FEED" --previous
+expect_exit 64 "verify-appcast rejects a missing previous feed" verify_args "$GOOD_FEED" --previous "$T/missing.xml"
+expect_exit 64 "verify-appcast rejects a short public key" "$T/verify" --appcast "$GOOD_FEED" --dmg "$T/dummy.dmg" --public-key AAAA --version 9.9.9 --build 42 --url "$URL"
+
 expect_exit 0 "publish-release.sh passes bash -n" bash -n Tools/publish-release.sh
 if [ -x Tools/publish-release.sh ]; then ok "publish-release.sh is executable"; else fail "publish-release.sh is executable"; fi
 expect_exit 0 "publish-release.sh --help exits 0" Tools/publish-release.sh --help
-has out 'Usage: Tools/publish-release.sh <tag> <dmg> --notes <file> [--title "<title>"] [--dry-run]' "publish-release.sh --help prints the usage line"
+has out 'Usage: Tools/publish-release.sh <tag> <dmg> --notes <file> --appcast <appcast.xml> [--title "<title>"] [--dry-run]' "publish-release.sh --help prints the usage line"
 expect_exit 64 "publish-release.sh without arguments exits 64" Tools/publish-release.sh
-expect_exit 64 "publish-release.sh requires --notes" Tools/publish-release.sh v9.9.9 "$T/dummy.dmg" --dry-run
-expect_exit 64 "publish-release.sh rejects a missing DMG" Tools/publish-release.sh v9.9.9 "$T/missing.dmg" --notes "$T/notes.txt" --dry-run
-expect_exit 64 "publish-release.sh rejects a malformed tag" Tools/publish-release.sh 'v9 9' "$T/dummy.dmg" --notes "$T/notes.txt" --dry-run
+expect_exit 64 "publish-release.sh requires --notes" Tools/publish-release.sh v9.9.9 "$T/dummy.dmg" --appcast "$GOOD_FEED" --dry-run
+has err "--notes is required" "publish-release.sh names --notes"
+expect_exit 64 "publish-release.sh requires --appcast" Tools/publish-release.sh v9.9.9 "$T/dummy.dmg" --notes "$T/notes.txt" --dry-run
+has err "--appcast is required" "publish-release.sh names --appcast"
+expect_exit 64 "publish-release.sh rejects a feed with another name" Tools/publish-release.sh v9.9.9 "$T/dummy.dmg" --notes "$T/dummy.zip" --appcast "$T/page.xml" --dry-run
+has err "named appcast.xml" "publish-release.sh says what the feed must be called"
+expect_exit 64 "publish-release.sh rejects a missing feed" Tools/publish-release.sh v9.9.9 "$T/dummy.dmg" --notes "$T/dummy.zip" --appcast "$T/appcast.xml" --dry-run
+has err "no such feed file" "publish-release.sh names the missing feed"
+expect_exit 64 "publish-release.sh rejects a missing DMG" Tools/publish-release.sh v9.9.9 "$T/missing.dmg" --notes "$T/notes.txt" --appcast "$GOOD_FEED" --dry-run
+has err "no such file" "publish-release.sh names the missing DMG"
+printf 'not a real disk image\n' > "$T/spaced name.dmg"
+expect_exit 64 "publish-release.sh rejects a DMG name GitHub would change" Tools/publish-release.sh v9.9.9 "$T/spaced name.dmg" --notes "$T/dummy.zip" --appcast "$GOOD_FEED" --dry-run
+has err "may hold only" "publish-release.sh says which characters are allowed"
+expect_exit 64 "publish-release.sh rejects a malformed tag" Tools/publish-release.sh 'v9 9' "$T/dummy.dmg" --notes "$T/notes.txt" --appcast "$GOOD_FEED" --dry-run
+has err "tag must use" "publish-release.sh names the malformed tag"
 # Stand-in gh scripts: gh-out answers "not logged in", gh-in answers "logged in"; both only log their arguments.
 mkdir -p "$T/gh-out" "$T/gh-in"
 printf '#!/bin/sh\necho "$*" >> "%s/gh.log"\nexit 1\n' "$T" > "$T/gh-out/gh"
 printf '#!/bin/sh\necho "$*" >> "%s/gh.log"\nexit 0\n' "$T" > "$T/gh-in/gh"
 chmod 755 "$T/gh-out/gh" "$T/gh-in/gh"
-expect_exit 69 "publish-release.sh exits 69 when gh is not logged in" env PATH="$T/gh-out:$PATH" Tools/publish-release.sh v0.6.0 "$T/dummy.dmg" --notes "$T/notes.txt" --dry-run
-has err "gh auth login" "publish-release.sh says how to log in"
-expect_exit 64 "publish-release.sh refuses a tag that does not exist" env PATH="$T/gh-in:$PATH" Tools/publish-release.sh v0.0.0-missing "$T/dummy.dmg" --notes "$T/notes.txt" --dry-run
+# A --notes file that does not exist would stop these first, so they point at one that does.
+expect_exit 64 "publish-release.sh refuses a tag that does not exist" env PATH="$T/gh-in:$PATH" Tools/publish-release.sh v0.0.0-missing "$T/dummy.dmg" --notes "$T/dummy.zip" --appcast "$GOOD_FEED" --dry-run
 has err "does not exist" "publish-release.sh names the missing tag"
-expect_exit 64 "publish-release.sh refuses a tag that is not at HEAD" env PATH="$T/gh-in:$PATH" Tools/publish-release.sh v0.6.0 "$T/dummy.dmg" --notes "$T/notes.txt" --dry-run
+expect_exit 64 "publish-release.sh refuses a tag that is not at HEAD" env PATH="$T/gh-in:$PATH" Tools/publish-release.sh v0.6.0 "$T/dummy.dmg" --notes "$T/dummy.zip" --appcast "$GOOD_FEED" --dry-run
 has err "not at HEAD" "publish-release.sh explains the tag mismatch"
 mkdir -p "$T/pub/Tools"
-cp Tools/publish-release.sh "$T/pub/Tools/publish-release.sh"
+cp Tools/publish-release.sh Tools/verify-appcast.swift "$T/pub/Tools/"
 printf '/dist/\n' > "$T/pub/.gitignore"
 tgit -C "$T/pub" init -q
-tgit -C "$T/pub" add .gitignore Tools/publish-release.sh
+tgit -C "$T/pub" add .gitignore Tools/publish-release.sh Tools/verify-appcast.swift
 tgit -C "$T/pub" commit -q -m "publish test fixture"
 tgit -C "$T/pub" tag -a v9.9.9 -m "v9.9.9"
 printf 'First notarized release.\n' > "$T/notes.md"
 SUM="$(cd "$T" >/dev/null && shasum -a 256 dummy.dmg)"
 rm -f "$T/gh.log"
-expect_exit 0 "publish-release.sh --dry-run exits 0 for a tag at HEAD" env PATH="$T/gh-in:$PATH" "$T/pub/Tools/publish-release.sh" v9.9.9 "$T/dummy.dmg" --notes "$T/notes.md" --dry-run
+expect_exit 69 "publish-release.sh exits 69 when gh is not logged in" env PATH="$T/gh-out:$PATH" "$T/pub/Tools/publish-release.sh" v9.9.9 "$T/dummy.dmg" --notes "$T/notes.md" --appcast "$GOOD_FEED"
+has err "gh auth login" "publish-release.sh says how to log in"
+has gh.log "auth status" "publish-release.sh checks gh auth status"
+rm -f "$T/gh.log"
+expect_exit 0 "publish-release.sh --dry-run exits 0 for a tag at HEAD" env PATH="$T/gh-out:$PATH" "$T/pub/Tools/publish-release.sh" v9.9.9 "$T/dummy.dmg" --notes "$T/notes.md" --appcast "$GOOD_FEED" --dry-run
+has out "dry-run: gh auth status" "dry run prints the gh login check"
+has out "dry-run: xcrun swift $(shown "$T/pub/Tools/verify-appcast.swift") --appcast $(shown "$GOOD_FEED")" "dry run prints the feed check"
+has out "--url $URL" "the feed check expects the tag's download URL"
 has out "dry-run: git push origin v9.9.9" "dry run pushes the tag"
-has out "dry-run: gh release create v9.9.9 $(shown "$T/dummy.dmg") --title v9.9.9 --notes-file $(shown "$T/pub/dist/release-notes-v9.9.9.md") --verify-tag" "dry run creates the release from the pushed tag with the DMG and the notes copy"
+has out "dry-run: gh release create v9.9.9 $(shown "$T/dummy.dmg") $(shown "$GOOD_FEED") --title v9.9.9 --notes-file $(shown "$T/pub/dist/release-notes-v9.9.9.md") --verify-tag --latest" "dry run creates the latest release with the DMG, the feed and the notes copy"
+has out "$FEED_URL" "dry run prints the download of the published feed"
+has out "compare the SHA-256 of both downloads" "dry run prints the comparison"
 has out "nothing was pushed or published" "dry run says nothing was published"
 if [ -f "$T/pub/dist/release-notes-v9.9.9.md" ]; then ok "dry run writes the notes copy into dist/"; else fail "dry run writes the notes copy into dist/"; fi
 has pub/dist/release-notes-v9.9.9.md "First notarized release." "the notes copy keeps the notes"
 has pub/dist/release-notes-v9.9.9.md "## SHA-256" "the notes copy gains a SHA-256 section"
 has pub/dist/release-notes-v9.9.9.md "$SUM" "the SHA-256 section holds shasum -a 256 of the DMG"
-has gh.log "auth status" "publish-release.sh checks gh auth status"
-lacks gh.log "release create" "dry run never calls gh release create"
+if [ -e "$T/gh.log" ]; then fail "dry run never runs gh"; else ok "dry run never runs gh"; fi
 
 # --- TOOLS-1: publish-release.sh refuses a DMG that is not notarized, stapled and accepted ---
 # Stand-ins for every tool that would look at the DMG, push or publish. Each logs its call to $STANDIN_LOG;
 # STANDIN_FAIL names the one thing that fails. The git stand-in swallows "push" and hands everything else to the real git.
 # The hdiutil stand-in "mounts" a fake app holding STANDIN_BUNDLE_ID and STANDIN_VERSION, and "detaches" by emptying
 # the mount folder.
-mkdir -p "$T/stand" "$T/stand-tmp"
+mkdir -p "$T/stand" "$T/stand-tmp" "$T/swift-tmp"
 REAL_GIT="$(command -v git)"
+REAL_XCRUN="$(command -v xcrun)"
 cat > "$T/stand/git" <<SH
 #!/bin/sh
 if [ "\$1" = "push" ]; then
@@ -317,6 +495,9 @@ SH
 cat > "$T/stand/xcrun" <<'SH'
 #!/bin/sh
 echo "xcrun $*" >> "$STANDIN_LOG"
+# The feed check is the thing under test, so the real verify-appcast.swift runs. swift leaves an empty folder in
+# TMPDIR, so it gets its own and the leftover checks see only what the scripts under test made.
+[ "$1" != "swift" ] || TMPDIR="${STANDIN_LOG%/*}/swift-tmp" exec "$REAL_XCRUN" "$@"
 case "$1 $2 $3" in
     "stapler validate "*.dmg) [ "$STANDIN_FAIL" != "staple-dmg" ] ;;
     "stapler validate "*.app) [ "$STANDIN_FAIL" != "staple-app" ] ;;
@@ -358,6 +539,9 @@ case "$verb" in
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>$STANDIN_BUNDLE_ID</string>
 <key>CFBundleShortVersionString</key><string>$STANDIN_VERSION</string>
+<key>CFBundleVersion</key><string>$STANDIN_BUILD</string>
+<key>SUFeedURL</key><string>$STANDIN_FEED</string>
+<key>SUPublicEDKey</key><string>$STANDIN_KEY</string>
 </dict></plist>
 PLIST
         [ "$STANDIN_FAIL" != "second-app" ] || mkdir "$mp/Extra.app"
@@ -369,26 +553,67 @@ PLIST
         ;;
     detach)
         case "$1" in
-            */mad-publish.*) rm -rf "$1"/* ;;
+            */mad-publish.* | */mad-appcast-mount.*) rm -rf "$1"/* ;;
             *) exit 1 ;;
         esac
         ;;
     *) exit 1 ;;
 esac
 SH
-chmod 755 "$T/stand/git" "$T/stand/gh" "$T/stand/xcrun" "$T/stand/spctl" "$T/stand/codesign" "$T/stand/hdiutil"
+# The curl stand-in "downloads" STANDIN_PUBLISHED as the feed and STANDIN_DMG as anything else, and answers a status
+# request with STANDIN_HTTP (000 is a request that never got an answer).
+cat > "$T/stand/curl" <<'SH'
+#!/bin/sh
+echo "curl $*" >> "$STANDIN_LOG"
+out=""
+url=""
+status=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift ;;
+        -w) status=1; shift ;;
+        --proto | --proto-redir | --max-time | --retry | --retry-delay) shift ;;
+        https://*) url="$1" ;;
+    esac
+    shift
+done
+if [ "$status" = "1" ]; then
+    printf '%s' "$STANDIN_HTTP"
+    [ "$STANDIN_HTTP" != "000" ] || exit 6
+    exit 0
+fi
+[ "$STANDIN_FAIL" != "download" ] || exit 22
+case "$url" in
+    */appcast.xml)
+        cp "$STANDIN_PUBLISHED" "$out"
+        [ "$STANDIN_FAIL" != "published-feed" ] || echo changed >> "$out"
+        ;;
+    *)
+        cp "$STANDIN_DMG" "$out"
+        [ "$STANDIN_FAIL" != "published-dmg" ] || echo changed >> "$out"
+        ;;
+esac
+SH
+chmod 755 "$T/stand/git" "$T/stand/gh" "$T/stand/xcrun" "$T/stand/spctl" "$T/stand/codesign" "$T/stand/hdiutil" "$T/stand/curl"
 
 # publish_standins <failure> <bundle id> <version>: a real (not dry) publish of v9.9.9 against the stand-ins.
+# The feed it publishes and what the app in the DMG says; the feed cases below change one and put it back.
+PUB_APPCAST="$GOOD_FEED"
+PUB_BUILD=42
+PUB_KEY="$PUB"
+PUB_FEED="$FEED_URL"
 publish_standins() {
     rm -f "$T/standin.log"
     env PATH="$T/stand:$PATH" TMPDIR="$T/stand-tmp" STANDIN_LOG="$T/standin.log" STANDIN_FAIL="$1" \
         STANDIN_BUNDLE_ID="$2" STANDIN_VERSION="$3" STANDIN_OUTSIDE="$T/outside.app" \
-        "$T/pub/Tools/publish-release.sh" v9.9.9 "$T/dummy.dmg" --notes "$T/notes.md"
+        STANDIN_BUILD="$PUB_BUILD" STANDIN_KEY="$PUB_KEY" STANDIN_FEED="$PUB_FEED" \
+        STANDIN_PUBLISHED="$PUB_APPCAST" STANDIN_DMG="$T/dummy.dmg" REAL_XCRUN="$REAL_XCRUN" \
+        "$T/pub/Tools/publish-release.sh" v9.9.9 "$T/dummy.dmg" --notes "$T/notes.md" --appcast "$PUB_APPCAST"
 }
 
 # detached <label>: whatever was attached was detached, and no mount folder is left behind.
 detached() {
-    if grep -qF "hdiutil attach" "$T/standin.log" && ! grep -qF "hdiutil detach" "$T/standin.log"; then
+    if [ -f "$T/standin.log" ] && grep -qF "hdiutil attach" "$T/standin.log" && ! grep -qF "hdiutil detach" "$T/standin.log"; then
         fail "$1 (attached and never detached)"
     fi
     if [ -n "$(ls -A "$T/stand-tmp")" ]; then
@@ -425,7 +650,23 @@ has standin.log "hdiutil attach -readonly -nobrowse -mountpoint $T/stand-tmp/mad
 has standin.log "spctl --assess --type execute -v" "Gatekeeper assesses the app"
 has standin.log "codesign --verify --deep --strict" "the app's signature is verified"
 has standin.log "git push origin v9.9.9" "then the tag is pushed"
-has standin.log "gh release create v9.9.9" "then the release is created"
+has standin.log "gh release create v9.9.9 $T/dummy.dmg $GOOD_FEED --title v9.9.9" "then the release is created with the DMG and the feed"
+has standin.log "--verify-tag --latest" "and marked latest"
+has standin.log "xcrun swift $T/pub/Tools/verify-appcast.swift --appcast $GOOD_FEED" "the feed is checked"
+has standin.log "$FEED_URL" "the published feed is downloaded"
+has standin.log "$URL" "the published DMG is downloaded"
+has out "the published feed is the local file" "the published feed is compared"
+has out "the published DMG is the local file" "the published DMG is compared"
+CHECK_LINE="$(grep -nF "xcrun swift" "$T/standin.log" | head -1 | cut -d: -f1 || true)"
+CREATE_LINE="$(grep -nF "gh release create" "$T/standin.log" | head -1 | cut -d: -f1 || true)"
+FETCH_LINE="$(grep -nF "curl " "$T/standin.log" | head -1 | cut -d: -f1 || true)"
+PUSH_AT="$(grep -nF "git push" "$T/standin.log" | head -1 | cut -d: -f1 || true)"
+if [ -n "$CHECK_LINE" ] && [ -n "$PUSH_AT" ] && [ -n "$CREATE_LINE" ] && [ -n "$FETCH_LINE" ] \
+    && [ "$CHECK_LINE" -lt "$PUSH_AT" ] && [ "$CREATE_LINE" -lt "$FETCH_LINE" ]; then
+    ok "the feed is checked before the push and downloaded after the release"
+else
+    fail "the feed is checked before the push and downloaded after the release"
+fi
 DETACH_LINE="$(grep -nF "hdiutil detach" "$T/standin.log" | head -1 | cut -d: -f1 || true)"
 PUSH_LINE="$(grep -nF "git push" "$T/standin.log" | head -1 | cut -d: -f1 || true)"
 if [ -n "$DETACH_LINE" ] && [ -n "$PUSH_LINE" ] && [ "$DETACH_LINE" -lt "$PUSH_LINE" ]; then
@@ -437,14 +678,340 @@ detached "a successful publish leaves nothing mounted"
 
 # A dry run prints the checks and runs none of them.
 rm -f "$T/trap.log"
-expect_exit 0 "publish-release.sh --dry-run exits 0 with every DMG tool failing" env PATH="$T/trap-xcrun:$T/trap:$T/gh-in:$PATH" "$T/pub/Tools/publish-release.sh" v9.9.9 "$T/dummy.dmg" --notes "$T/notes.md" --dry-run
-if [ -e "$T/trap.log" ]; then fail "dry run calls no stapler, spctl, codesign or hdiutil"; else ok "dry run calls no stapler, spctl, codesign or hdiutil"; fi
+expect_exit 0 "publish-release.sh --dry-run exits 0 with every DMG tool failing" env PATH="$T/trap-xcrun:$T/trap:$T/gh-in:$PATH" "$T/pub/Tools/publish-release.sh" v9.9.9 "$T/dummy.dmg" --notes "$T/notes.md" --appcast "$GOOD_FEED" --dry-run
+if [ -e "$T/trap.log" ]; then fail "dry run calls no stapler, spctl, codesign or hdiutil";else ok "dry run calls no stapler, spctl, codesign or hdiutil"; fi
 has out "dry-run: xcrun stapler validate $(shown "$T/dummy.dmg")" "dry run prints the DMG ticket check"
 has out "dry-run: spctl --assess --type open --context context:primary-signature -v $(shown "$T/dummy.dmg")" "dry run prints the DMG Gatekeeper check"
 has out "dry-run: hdiutil attach -readonly -nobrowse -mountpoint" "dry run prints the mount"
 has out "dry-run: spctl --assess --type execute -v" "dry run prints the app Gatekeeper check"
 has out "dry-run: codesign --verify --deep --strict" "dry run prints the app signature check"
 has out "com.mikekuta.MacAppDuplicator and version 9.9.9" "dry run prints the identifier and version check"
+
+# --- Task 8: publish-release.sh refuses a feed that does not describe the DMG, and checks what it published ---
+# feed_refusal <name> <error text> <appcast>: refused before the push.
+feed_refusal() {
+    PUB_APPCAST="$3"
+    publish_refusal "$1" none "$MAD_ID" 9.9.9 "$2"
+    has err "does not match the DMG" "$1: the feed check is what stops the publish"
+    PUB_APPCAST="$GOOD_FEED"
+}
+
+feed_refusal "a feed with an unsigned item" "no sparkle:edSignature" "$UNSIGNED_FEED"
+feed_refusal "a feed signed with another key" "does not verify" "$OTHER_KEY_FEED"
+feed_refusal "a feed with the wrong length" "the item's length is" "$LENGTH_FEED"
+feed_refusal "a feed that links another tag" "the item's enclosure URL is" "$TAG_FEED"
+feed_refusal "a feed from before this release" "0 items with build 42" "$PREVIOUS_FEED"
+feed_refusal "a feed with a newer build" "higher than 42" "$NEWER_FEED"
+PUB_BUILD=43
+feed_refusal "a feed made for another build of the app" "0 items with build 43" "$GOOD_FEED"
+PUB_BUILD=4.2
+publish_refusal "an app whose build number is not a number" none "$MAD_ID" 9.9.9 "build number is \"4.2\""
+PUB_BUILD=42
+PUB_KEY=""
+publish_refusal "an app without an update key" none "$MAD_ID" 9.9.9 "no usable SUPublicEDKey"
+PUB_KEY="$PUB"
+PUB_FEED="https://example.com/appcast.xml"
+publish_refusal "an app that reads another feed" none "$MAD_ID" 9.9.9 "SUFeedURL is \"https://example.com/appcast.xml\""
+PUB_FEED="$FEED_URL"
+
+# published_wrong <name> <failure> <error text>: the release is out, so the script must fail and say what to do.
+published_wrong() {
+    expect_exit 1 "publish-release.sh fails when $1" publish_standins "$2" "$MAD_ID" 9.9.9
+    has err "$3" "$1: the error names the check"
+    has err "already public" "$1: the error says the release is public"
+    has err "gh release edit v9.9.9 --prerelease" "$1: the error says how to withdraw it"
+    has standin.log "gh release create" "$1: it is found after publishing"
+    lacks out "publish: released" "$1: no success line"
+    detached "$1: the volume is detached and the downloads are removed"
+}
+
+published_wrong "the published feed differs" published-feed "the published feed at"
+published_wrong "the published DMG differs" published-dmg "the published DMG at"
+published_wrong "the published feed cannot be downloaded" download "could not download the published feed"
+
+# --- Task 8: make-appcast.sh ---
+# A fixture copy of the script with a stand-in generate_appcast where the build would put Sparkle's; the hdiutil, curl
+# and xcrun stand-ins above do the rest. Like the real tool, the stand-in adds the new item to the previous feed,
+# replaces an item with the same build and exits 0 when it signs with the wrong key.
+expect_exit 0 "make-appcast.sh passes bash -n" bash -n Tools/make-appcast.sh
+if [ -x Tools/make-appcast.sh ]; then ok "make-appcast.sh is executable"; else fail "make-appcast.sh is executable"; fi
+expect_exit 0 "make-appcast.sh --help exits 0" Tools/make-appcast.sh --help
+has out 'Usage: Tools/make-appcast.sh <dmg> --notes <file> (--previous <appcast.xml> | --fetch-previous | --first)' "make-appcast.sh --help prints the usage line"
+
+expect_exit 64 "make-appcast.sh without arguments exits 64" Tools/make-appcast.sh
+expect_exit 64 "make-appcast.sh requires --notes" Tools/make-appcast.sh "$T/dummy.dmg" --first
+has err "--notes is required" "make-appcast.sh names --notes"
+expect_exit 64 "make-appcast.sh requires a previous feed option" Tools/make-appcast.sh "$T/dummy.dmg" --notes "$T/notes.md"
+has err "--previous, --fetch-previous and --first" "make-appcast.sh names the three options"
+expect_exit 64 "make-appcast.sh rejects two previous feed options" Tools/make-appcast.sh "$T/dummy.dmg" --notes "$T/notes.md" --first --fetch-previous
+has err "only one of" "make-appcast.sh says to give one"
+expect_exit 64 "make-appcast.sh rejects a file that is not a DMG" Tools/make-appcast.sh "$T/dummy.zip" --notes "$T/notes.md" --first
+expect_exit 64 "make-appcast.sh rejects a missing DMG" Tools/make-appcast.sh "$T/missing.dmg" --notes "$T/notes.md" --first
+expect_exit 64 "make-appcast.sh rejects a DMG name GitHub would change" Tools/make-appcast.sh "$T/spaced name.dmg" --notes "$T/notes.md" --first
+has err "may hold only" "make-appcast.sh says which characters are allowed"
+expect_exit 64 "make-appcast.sh rejects a missing notes file" Tools/make-appcast.sh "$T/dummy.dmg" --notes "$T/missing.md" --first
+expect_exit 64 "make-appcast.sh rejects a missing previous feed" Tools/make-appcast.sh "$T/dummy.dmg" --notes "$T/notes.md" --previous "$T/missing.xml"
+expect_exit 64 "make-appcast.sh rejects a missing key file" Tools/make-appcast.sh "$T/dummy.dmg" --notes "$T/notes.md" --first --ed-key-file "$T/missing-key"
+expect_exit 64 "make-appcast.sh rejects an unknown option" Tools/make-appcast.sh "$T/dummy.dmg" --bogus
+expect_exit 64 "make-appcast.sh rejects an option without a value" Tools/make-appcast.sh "$T/dummy.dmg" --first --notes
+expect_exit 64 "make-appcast.sh rejects a folder as the output" Tools/make-appcast.sh "$T/dummy.dmg" --notes "$T/notes.md" --first --output "$T"
+
+MK="$T/mk"
+mkdir -p "$MK/Tools" "$T/mk2/Tools"
+cp Tools/make-appcast.sh Tools/verify-appcast.swift "$MK/Tools/"
+cp Tools/make-appcast.sh Tools/verify-appcast.swift "$T/mk2/Tools/"
+MK_BIN="$MK/.build/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin"
+mkdir -p "$MK_BIN"
+cat > "$MK_BIN/generate_appcast" <<'SH'
+#!/bin/sh
+echo "generate_appcast $*" >> "$STANDIN_LOG"
+prefix=""
+folder=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --download-url-prefix) prefix="$2"; shift ;;
+        --account | --ed-key-file | --maximum-deltas | --link) shift ;;
+        --*) ;;
+        *) folder="$1" ;;
+    esac
+    shift
+done
+echo "folder: $(ls "$folder" | tr '\n' ' ')" >> "$STANDIN_LOG"
+[ "$STANDIN_GEN" != "fail" ] || exit 1
+if [ "$STANDIN_GEN" = "nothing" ]; then
+    rm -f "$folder/appcast.xml"
+    exit 0
+fi
+dmg="$(ls "$folder"/*.dmg)"
+key="$STANDIN_PRIVATE_KEY"
+[ "$STANDIN_GEN" != "other-key" ] || key="$STANDIN_OTHER_KEY"
+signature=""
+[ "$STANDIN_GEN" = "unsigned" ] || signature=" sparkle:edSignature=\"$("$STANDIN_ED" sign "$key" "$dmg")\""
+old=""
+[ ! -f "$folder/appcast.xml" ] || old="$(sed -n 's/.*<channel>\(.*\)<\/channel>.*/\1/p' "$folder/appcast.xml")"
+case "$old" in
+    *"<sparkle:version>$STANDIN_BUILD</sparkle:version>"*) old="" ;;
+esac
+{
+    printf '<?xml version="1.0" encoding="utf-8"?>\n<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>'
+    printf '<item><sparkle:version>%s</sparkle:version><sparkle:shortVersionString>%s</sparkle:shortVersionString>' "$STANDIN_BUILD" "$STANDIN_VERSION"
+    printf '<enclosure url="%s%s" length="%s"%s/></item>' "$prefix" "$(basename "$dmg")" "$(wc -c < "$dmg" | tr -d ' ')" "$signature"
+    printf '%s</channel></rss>\n' "$old"
+} > "$folder/appcast.xml"
+SH
+chmod 755 "$MK_BIN/generate_appcast"
+
+MK_NOTES="$T/notes.md"
+MK_ID="$MAD_ID"
+MK_VERSION=9.9.9
+MK_BUILD=42
+MK_KEY="$PUB"
+MK_FEED="$FEED_URL"
+MK_HTTP=404
+MK_FAIL=none
+MK_GEN=good
+MK_PUBLISHED="$PREVIOUS_FEED"
+MK_OUT="$MK/dist/appcast.xml"
+# mk_run <options>: the fixture's make-appcast.sh on the dummy DMG against the stand-ins.
+mk_run() {
+    rm -f "$T/standin.log"
+    env PATH="$T/stand:$PATH" TMPDIR="$T/stand-tmp" STANDIN_LOG="$T/standin.log" STANDIN_FAIL="$MK_FAIL" \
+        STANDIN_BUNDLE_ID="$MK_ID" STANDIN_VERSION="$MK_VERSION" STANDIN_BUILD="$MK_BUILD" STANDIN_KEY="$MK_KEY" \
+        STANDIN_FEED="$MK_FEED" STANDIN_HTTP="$MK_HTTP" STANDIN_GEN="$MK_GEN" STANDIN_PUBLISHED="$MK_PUBLISHED" \
+        STANDIN_DMG="$T/dummy.dmg" STANDIN_OUTSIDE="$T/outside.app" STANDIN_ED="$T/ed" \
+        STANDIN_PRIVATE_KEY="$T/key" STANDIN_OTHER_KEY="$T/other-key" REAL_XCRUN="$REAL_XCRUN" \
+        "$MK/Tools/make-appcast.sh" "$T/dummy.dmg" --notes "$MK_NOTES" "$@"
+}
+
+# mk_refusal <name> <error text> <options>: exit 1, and the feed that was there is left as it was.
+mk_refusal() {
+    local name="$1" text="$2"
+    shift 2
+    mkdir -p "$MK/dist"
+    printf 'the feed from before\n' > "$MK_OUT"
+    expect_exit 1 "make-appcast.sh refuses $name" mk_run "$@"
+    has err "$text" "$name: the refusal names the check"
+    has err "no feed was written" "$name: the refusal says nothing was written"
+    if [ "$(cat "$MK_OUT")" = "the feed from before" ] && [ "$(ls -A "$MK/dist")" = "appcast.xml" ]; then
+        ok "$name: the output is left as it was"
+    else
+        fail "$name: the output is left as it was"
+    fi
+    detached "$name: nothing stays mounted or in TMPDIR"
+}
+
+# --first: only a 404 from the published address starts a new feed.
+expect_exit 0 "make-appcast.sh --first writes a feed when none is published" mk_run --first
+has out "appcast: macOS App Duplicator 9.9.9 (42)" "it reads the version and build from the app in the DMG"
+has out "appcast: wrote $MK_OUT" "it writes dist/appcast.xml by default"
+has mk/dist/appcast.xml "$URL" "the feed links the tag's download"
+has standin.log "generate_appcast --account mac-app-duplicator --embed-release-notes --maximum-deltas 0 --download-url-prefix $DOWNLOADS/v9.9.9/ --link https://github.com/cubbieblue16/MacAppDuplicator " "generate_appcast gets the fixed account and options"
+has standin.log "folder: dummy.dmg dummy.md" "it works on a folder with only the DMG and the notes"
+has standin.log "hdiutil attach -readonly -nobrowse -mountpoint $T/stand-tmp/mad-appcast-mount." "the DMG is mounted read-only in a temporary folder"
+detached "a successful run leaves nothing mounted or in TMPDIR"
+MK_HTTP=200
+mk_refusal "--first while a feed is published" "a feed is already published" --first
+lacks standin.log "generate_appcast" "--first with a live feed: nothing is signed"
+MK_HTTP=500
+mk_refusal "--first when the server answers 500" "answered 500" --first
+MK_HTTP=000
+mk_refusal "--first when the server cannot be reached" "cannot tell whether a feed is already published" --first
+MK_HTTP=404
+
+# --fetch-previous: a failed download is an error, never an empty feed.
+MK_FAIL=download
+mk_refusal "--fetch-previous when the download fails" "could not download the published feed" --fetch-previous
+lacks standin.log "generate_appcast" "a failed download: nothing is signed"
+MK_FAIL=none
+: > "$T/zero.xml"
+MK_PUBLISHED="$T/zero.xml"
+mk_refusal "an empty published feed" "is empty" --fetch-previous
+MK_PUBLISHED="$T/page.xml"
+mk_refusal "a published address that serves a web page" "did not pass" --fetch-previous
+MK_PUBLISHED="$PREVIOUS_FEED"
+rm -rf "$MK/dist"
+expect_exit 0 "make-appcast.sh --fetch-previous adds to the published feed" mk_run --fetch-previous
+has standin.log "--proto =https --proto-redir =https" "the download is https only, redirects included"
+has standin.log "--fail -o" "an HTTP error fails the download"
+has standin.log "$FEED_URL" "it downloads the app's feed address"
+has standin.log "folder: appcast.xml dummy.dmg dummy.md" "the previous feed goes in with the DMG and the notes"
+has mk/dist/appcast.xml "$OLD_URL" "the older item is kept"
+has mk/dist/appcast.xml "$URL" "the new item is added"
+
+cp "$PREVIOUS_FEED" "$MK_OUT"
+expect_exit 0 "make-appcast.sh can rewrite the feed it was given" mk_run --previous "$MK_OUT" --ed-key-file "$T/key"
+has standin.log "generate_appcast --ed-key-file $T/key " "--ed-key-file replaces the keychain account"
+lacks standin.log "--account" "no keychain account is named with a key file"
+lacks standin.log "curl " "--previous downloads nothing"
+has mk/dist/appcast.xml "$OLD_URL" "the older item is still there"
+expect_exit 0 "make-appcast.sh takes --output and --account" mk_run --first --account some-name --output "$T/mk-out/deep/feed.xml"
+has standin.log "generate_appcast --account some-name " "--account is passed on"
+if [ -s "$T/mk-out/deep/feed.xml" ]; then ok "--output is written, folders included"; else fail "--output is written, folders included"; fi
+
+mk_refusal "a build the previous feed already has" "not higher than build 42" --previous "$SAME_FEED"
+mk_refusal "a previous feed with a higher build" "higher than 42" --previous "$NEXT_FEED"
+MK_GEN=unsigned
+mk_refusal "an unsigned item" "no sparkle:edSignature" --first
+MK_GEN=other-key
+mk_refusal "an item signed with another key" "does not verify" --first
+MK_GEN=fail
+mk_refusal "a failing generate_appcast" "generate_appcast failed" --first
+MK_GEN=nothing
+mk_refusal "a generate_appcast that writes nothing" "wrote no appcast.xml" --first
+MK_GEN=good
+MK_NOTES="$T/blank.md"
+printf ' \n\n\t\n' > "$MK_NOTES"
+mk_refusal "empty release notes" "release notes are empty" --first
+MK_NOTES="$T/notes.md"
+MK_ID=com.example.other
+mk_refusal "another app" "bundle identifier is \"com.example.other\"" --first
+MK_ID="$MAD_ID"
+MK_FEED="https://example.com/appcast.xml"
+mk_refusal "an app that reads another feed" "SUFeedURL is \"https://example.com/appcast.xml\"" --first
+MK_FEED="$FEED_URL"
+MK_KEY=""
+mk_refusal "an app without an update key" "no usable SUPublicEDKey" --first
+MK_KEY="$PUB"
+MK_BUILD=4.2
+mk_refusal "a build number that is not a number" "build number is \"4.2\"" --first
+MK_BUILD=42
+MK_VERSION="9/9"
+mk_refusal "a version that would change the download URL" "not digits and dots" --first
+MK_VERSION=9.9.9
+MK_FAIL=attach
+mk_refusal "a DMG that does not mount" "could not mount" --first
+MK_FAIL=second-app
+mk_refusal "two apps in the DMG" "exactly one .app" --first
+MK_FAIL=linked-app
+mk_refusal "an app that is a link out of the DMG" "symbolic link" --first
+MK_FAIL=none
+
+expect_exit 69 "make-appcast.sh exits 69 without Sparkle's tool" "$T/mk2/Tools/make-appcast.sh" "$T/dummy.dmg" --notes "$T/notes.md" --first
+has err "run Tools/build-app.sh first" "it says how to get the tool"
+
+# Dry runs use no network, keychain or disk image: every tool that would is a trap, and Sparkle is not even there.
+mkdir -p "$T/trap-net"
+for tool in curl security gh; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/trap.log"\nexit 1\n' "$tool" "$T" > "$T/trap-net/$tool"
+    chmod 755 "$T/trap-net/$tool"
+done
+NET_TRAP_PATH="$T/trap-net:$T/trap-xcrun:$T/trap:$PATH"
+rm -f "$T/trap.log"
+expect_exit 0 "make-appcast.sh --first --dry-run exits 0" env PATH="$NET_TRAP_PATH" "$T/mk2/Tools/make-appcast.sh" "$T/dummy.dmg" --notes "$T/notes.md" --first --dry-run
+has out "answers 404" "dry run prints the check --first makes"
+has out "nothing was written" "dry run says nothing was written"
+expect_exit 0 "make-appcast.sh --fetch-previous --dry-run exits 0" env PATH="$NET_TRAP_PATH" "$T/mk2/Tools/make-appcast.sh" "$T/dummy.dmg" --notes "$T/notes.md" --fetch-previous --dry-run
+has out "$FEED_URL" "dry run prints the download"
+expect_exit 0 "make-appcast.sh --previous --dry-run exits 0" env PATH="$NET_TRAP_PATH" "$T/mk2/Tools/make-appcast.sh" "$T/dummy.dmg" --notes "$T/notes.md" --previous "$PREVIOUS_FEED" --dry-run
+has out "--account mac-app-duplicator --embed-release-notes --maximum-deltas 0" "dry run prints the generate_appcast call"
+has out "dry-run: xcrun swift Tools/verify-appcast.swift" "dry run prints the feed check"
+if [ -e "$T/mk2/dist" ]; then fail "a dry run writes no feed"; else ok "a dry run writes no feed"; fi
+expect_exit 0 "publish-release.sh --dry-run exits 0 with every network tool failing" env PATH="$NET_TRAP_PATH" "$T/pub/Tools/publish-release.sh" v9.9.9 "$T/dummy.dmg" --notes "$T/notes.md" --appcast "$GOOD_FEED" --dry-run
+if [ -e "$T/trap.log" ]; then fail "dry runs use no network, keychain or disk image"; else ok "dry runs use no network, keychain or disk image"; fi
+
+# --- Task 8: make-appcast.sh with the real generate_appcast ---
+# Ad-hoc signed stand-in apps in real disk images, signed with the throwaway key file, never the keychain. curl is a
+# stand-in, so nothing is downloaded.
+if [ -x "$REPO/.build/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast" ]; then
+    [ -e "$HOME/Library/Caches/Sparkle_generate_appcast" ] || SPARKLE_CACHE="$HOME/Library/Caches/Sparkle_generate_appcast"
+    mkdir -p "$T/curl-only" "$T/real/out"
+    printf '#!/bin/sh\nprintf 404\n' > "$T/curl-only/curl"
+    chmod 755 "$T/curl-only/curl"
+
+    # real_dmg <name> <version> <build> <public key>: sets REAL_DMG.
+    real_dmg() {
+        local app="$T/real/$1/macOS App Duplicator.app"
+        mkdir -p "$app/Contents/MacOS"
+        cp /usr/bin/true "$app/Contents/MacOS/App"
+        cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>App</string>
+<key>CFBundleIdentifier</key><string>$MAD_ID</string>
+<key>CFBundleName</key><string>macOS App Duplicator</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>$2</string>
+<key>CFBundleVersion</key><string>$3</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>SUFeedURL</key><string>$FEED_URL</string>
+<key>SUPublicEDKey</key><string>$4</string>
+</dict></plist>
+PLIST
+        codesign --force --sign - "$app" >/dev/null 2>&1 || fail "ad-hoc signing the $1 app"
+        REAL_DMG="$T/real/macOS-App-Duplicator-$2.dmg"
+        hdiutil create -quiet -srcfolder "$T/real/$1" -volname "MAD test $2" -format UDZO "$REAL_DMG" >/dev/null || fail "making the $1 DMG"
+    }
+    real_appcast() {
+        local dmg="$1"
+        shift
+        env PATH="$T/curl-only:$PATH" TMPDIR="$T/stand-tmp" Tools/make-appcast.sh "$dmg" --notes "$T/notes.md" \
+            --ed-key-file "$T/key" --output "$T/real/out/appcast.xml" "$@"
+    }
+    # real_refused <name> <error text> <dmg>: the feed that was there stays.
+    real_refused() {
+        cp "$T/real/out/appcast.xml" "$T/real/before.xml"
+        expect_exit 1 "make-appcast.sh refuses $1 (real generate_appcast)" real_appcast "$3" --previous "$T/real/out/appcast.xml"
+        has err "$2" "$1: the refusal names the check"
+        if cmp -s "$T/real/before.xml" "$T/real/out/appcast.xml"; then ok "$1: the feed stays"; else fail "$1: the feed stays"; fi
+    }
+
+    real_dmg first 9.9.8 41 "$PUB"
+    expect_exit 0 "make-appcast.sh --first signs a feed (real generate_appcast)" real_appcast "$REAL_DMG" --first
+    cp "$T/real/out/appcast.xml" "$T/real/first.xml"
+    real_dmg second 9.9.9 42 "$PUB"
+    expect_exit 0 "make-appcast.sh adds the next release (real generate_appcast)" real_appcast "$REAL_DMG" --previous "$T/real/first.xml"
+    has real/out/appcast.xml "$DOWNLOADS/v9.9.8/macOS-App-Duplicator-9.9.8.dmg" "the older item keeps its link"
+    has real/out/appcast.xml "$DOWNLOADS/v9.9.9/macOS-App-Duplicator-9.9.9.dmg" "the new item links its tag"
+    has real/out/appcast.xml "First notarized release." "the notes are embedded"
+    real_dmg stranger 9.9.10 43 "$OTHER_PUB"
+    real_refused "an app whose key did not sign the feed" "sparkle:edSignature" "$REAL_DMG"
+    real_dmg again 9.9.11 42 "$PUB"
+    real_refused "a build number that did not change" "not higher than build 42" "$REAL_DMG"
+    # swift itself leaves folders there; only the script's own are mad-*.
+    if ls "$T/stand-tmp" | grep -q '^mad-'; then fail "the real runs leave nothing of theirs in TMPDIR"; else ok "the real runs leave nothing of theirs in TMPDIR"; fi
+else
+    echo "skip: make-appcast.sh with the real generate_appcast (run Tools/build-app.sh first)"
+fi
 
 # --- release.sh checks the build number, Sparkle's nested code and the update keys ---
 # A fixture repository with stand-in build-app.sh, make-dmg.sh, codesign and spctl, so a whole --skip-notarize run is

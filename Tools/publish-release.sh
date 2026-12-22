@@ -1,36 +1,46 @@
 #!/usr/bin/env bash
 # Publishes a release DMG on GitHub Releases for an existing tag at HEAD.
-# Usage: Tools/publish-release.sh <tag> <dmg> --notes <file> [--title "<title>"] [--dry-run]
+# Usage: Tools/publish-release.sh <tag> <dmg> --notes <file> --appcast <appcast.xml> [--title "<title>"] [--dry-run]
 # Checks gh is logged in, the tag exists and points at HEAD, and the tree is clean; writes a copy of the notes with a
 # SHA-256 section into dist/; refuses a DMG that is not notarized, stapled and accepted by Gatekeeper, or whose app is
-# not this app at the tag's version; pushes the tag; creates the release with the DMG attached. Never creates the tag.
+# not this app at the tag's version, or an update feed that does not describe that DMG; pushes the tag; creates the
+# release with the DMG and the feed attached and marks it latest; downloads both again and compares them. Never creates
+# the tag. Every release marked latest must carry appcast.xml, or installed copies cannot update.
 set -euo pipefail
 
 usage() {
     cat <<'USAGE'
-Usage: Tools/publish-release.sh <tag> <dmg> --notes <file> [--title "<title>"] [--dry-run]
+Usage: Tools/publish-release.sh <tag> <dmg> --notes <file> --appcast <appcast.xml> [--title "<title>"] [--dry-run]
 
 Publishes <dmg> as a GitHub release for <tag>. The tag must already exist and point at HEAD
 (create it on the release commit with git tag -a <tag> -m <tag>); this script never creates it.
 Copies the notes to dist/release-notes-<tag>.md with a "## SHA-256" section holding
-shasum -a 256 of the DMG, checks the DMG, pushes the tag, then runs gh release create with
-the DMG attached.
+shasum -a 256 of the DMG, checks the DMG and the feed, pushes the tag, then runs gh release
+create --latest with the DMG and the feed attached. Afterwards it downloads the feed from the
+app's SUFeedURL and the DMG from the feed's link and compares their SHA-256 with the local files.
 
-Checks on the DMG, before anything is pushed (no option skips them):
+Checks before anything is pushed (no option skips them):
   1. the DMG has a stapled notarization ticket
   2. Gatekeeper accepts the DMG
   3. mounted read-only, it holds exactly one .app, which has a stapled ticket, is accepted
      by Gatekeeper and has a signature that verifies (codesign --verify --deep --strict)
-  4. that app is com.mikekuta.MacAppDuplicator and its version is the tag without the "v"
+  4. that app is com.mikekuta.MacAppDuplicator, its version is the tag without the "v" and its
+     SUFeedURL is this repository's latest appcast.xml
+  5. Tools/verify-appcast.swift passes: the feed holds the app's build once and none higher,
+     with this version, the DMG's length, the tag's download URL and a signature that
+     verifies with the app's SUPublicEDKey
 
 Options:
   --notes FILE      release notes (Markdown); required
+  --appcast FILE    the update feed made by Tools/make-appcast.sh, named appcast.xml; required
   --title TITLE     release title (default: the tag)
-  --dry-run         check the tag and the tree and write the notes copy, but print the DMG
-                    checks, the push and the gh command instead of running them
+  --dry-run         check the tag and the tree and write the notes copy, but print the gh login
+                    check, the DMG and feed checks, the push, the gh command and the download
+                    comparison instead of running them (no network, keychain or disk image)
   --help            show this help
 
-Exit status: 0 published (or dry run), 1 a step or a check of the DMG failed, 64 usage error
+Exit status: 0 published (or dry run), 1 a step or a check failed (also when the published
+files differ from the local ones; the release is then already public), 64 usage error
 or a tag that is missing or not at HEAD, 69 missing tool or gh not logged in.
 USAGE
 }
@@ -81,9 +91,16 @@ run() {
 }
 
 BUNDLE_ID="com.mikekuta.MacAppDuplicator"
+DOWNLOADS="https://github.com/cubbieblue16/MacAppDuplicator/releases/download"
+FEED_URL="https://github.com/cubbieblue16/MacAppDuplicator/releases/latest/download/appcast.xml"
+CURL_HTTPS=(curl -fsSL --proto "=https" --proto-redir "=https" --retry 3 --retry-all-errors --retry-delay 5 --max-time 600)
 MOUNT_DIR=""
+FETCH_DIR=""
+# Read from the app in the DMG, for the feed check.
+APP_BUILD=""
+APP_PUBLIC_KEY=""
 
-# Detaches the DMG and removes its mount folder; runs on every exit. rmdir fails while the volume is still mounted.
+# Detaches the DMG and removes its mount folder. rmdir fails while the volume is still mounted.
 unmount_dmg() {
     if [ -z "$MOUNT_DIR" ]; then
         return 0
@@ -94,11 +111,27 @@ unmount_dmg() {
     fi
     MOUNT_DIR=""
 }
-trap unmount_dmg EXIT
+
+cleanup() {
+    unmount_dmg
+    if [ -n "$FETCH_DIR" ]; then
+        rm -rf "$FETCH_DIR"
+    fi
+}
+trap cleanup EXIT
 
 refuse() {
     echo "error: $1; nothing was pushed or published" >&2
     exit 1
+}
+
+# info <app> <key>: that value of the app's Info.plist, or nothing. plutil reports a missing key on stdout, so its
+# output counts only when it succeeds.
+info() {
+    local value
+    if value="$(plutil -extract "$2" raw -o - "$1/Contents/Info.plist" 2>/dev/null)"; then
+        printf '%s' "$value"
+    fi
 }
 
 # verify_dmg <version>: exits 1 unless $DMG is notarized, stapled and accepted by Gatekeeper, and the one app inside is
@@ -115,6 +148,9 @@ verify_dmg() {
         show spctl --assess --type execute -v "$app"
         show codesign --verify --deep --strict "$app"
         echo "dry-run: check that the DMG holds exactly one .app, with bundle identifier $BUNDLE_ID and version $version"
+        echo "dry-run: check SUFeedURL is $FEED_URL"
+        APP_BUILD="<build>"
+        APP_PUBLIC_KEY="<SUPublicEDKey>"
         return 0
     fi
 
@@ -141,14 +177,81 @@ verify_dmg() {
     [ "$found" = "$BUNDLE_ID" ] || refuse "the app's bundle identifier is \"$found\", not $BUNDLE_ID"
     found="$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist" 2>/dev/null || true)"
     [ "$found" = "$version" ] || refuse "the app's version is \"$found\", but tag $TAG is for version $version"
+    found="$(info "$app" SUFeedURL)"
+    [ "$found" = "$FEED_URL" ] || refuse "the app's SUFeedURL is \"$found\", not $FEED_URL"
+    APP_BUILD="$(info "$app" CFBundleVersion)"
+    case "$APP_BUILD" in
+        "" | *[!0-9]*) refuse "the app's build number is \"$APP_BUILD\", not a number" ;;
+    esac
+    APP_PUBLIC_KEY="$(info "$app" SUPublicEDKey)"
+    case "$APP_PUBLIC_KEY" in
+        "" | *[!A-Za-z0-9+/=]*) refuse "the app has no usable SUPublicEDKey" ;;
+    esac
 
     unmount_dmg
     echo "publish: the DMG and the app $BUNDLE_ID $version in it passed every check"
 }
 
+# verify_feed <version>: exits 1 unless $APPCAST describes $DMG as the app's public key will accept it.
+verify_feed() {
+    local url
+    url="$DOWNLOADS/$TAG/$(basename "$DMG")"
+    if ! run xcrun swift "$REPO/Tools/verify-appcast.swift" --appcast "$APPCAST" --dmg "$DMG" \
+        --public-key "$APP_PUBLIC_KEY" --version "$1" --build "$APP_BUILD" --url "$url"; then
+        refuse "the feed $APPCAST does not match the DMG (Tools/verify-appcast.swift failed)"
+    fi
+}
+
+published_failure() {
+    {
+        echo "error: $1"
+        echo "The release $TAG is already public. Check what GitHub serves before doing anything else:"
+        echo "    curl -fsSL $FEED_URL | shasum -a 256    (local: shasum -a 256 $APPCAST)"
+        echo "If it stays different, installed copies may be offered a broken update. Do not delete the release;"
+        echo "take it out of \"latest\" with: gh release edit $TAG --prerelease"
+        echo "then publish a fixed release with a higher build number (spec §6.6)."
+    } >&2
+    exit 1
+}
+
+# digest <file>: the file's SHA-256.
+digest() {
+    local line
+    line="$(shasum -a 256 < "$1")" || return 1
+    printf '%s' "${line%% *}"
+}
+
+# same_as_published <url> <local file> <what>: downloads <url> and compares it with <local file>.
+same_as_published() {
+    local ours theirs
+    "${CURL_HTTPS[@]}" -o "$FETCH_DIR/asset" "$1" || published_failure "could not download the published $3 from $1"
+    ours="$(digest "$2")" || published_failure "shasum failed for $2"
+    theirs="$(digest "$FETCH_DIR/asset")" || published_failure "shasum failed for the downloaded $3"
+    [ "$ours" = "$theirs" ] || published_failure "the published $3 at $1 differs from $2"
+    echo "publish: the published $3 is the local file"
+    rm -f "$FETCH_DIR/asset"
+}
+
+# The feed from where installed copies read it, then the DMG from the link in it (verify_feed checked that link).
+verify_published() {
+    local url tmproot
+    url="$DOWNLOADS/$TAG/$(basename "$DMG")"
+    if [ "$DRY_RUN" = "1" ]; then
+        show "${CURL_HTTPS[@]}" -o "<folder>/appcast.xml" "$FEED_URL"
+        show "${CURL_HTTPS[@]}" -o "<folder>/$(basename "$DMG")" "$url"
+        echo "dry-run: compare the SHA-256 of both downloads with $APPCAST and $DMG"
+        return 0
+    fi
+    tmproot="${TMPDIR:-/tmp}"
+    FETCH_DIR="$(mktemp -d "${tmproot%/}/mad-published.XXXXXX")" || published_failure "could not make a temporary folder"
+    same_as_published "$FEED_URL" "$APPCAST" feed
+    same_as_published "$url" "$DMG" DMG
+}
+
 TAG=""
 DMG=""
 NOTES=""
+APPCAST=""
 TITLE=""
 DRY_RUN=0
 while [ $# -gt 0 ]; do
@@ -160,6 +263,11 @@ while [ $# -gt 0 ]; do
         --notes)
             need_value "$1" "${2-}"
             NOTES="$(abspath "$2")"
+            shift 2
+            ;;
+        --appcast)
+            need_value "$1" "${2-}"
+            APPCAST="$(abspath "$2")"
             shift 2
             ;;
         --title)
@@ -196,6 +304,9 @@ fi
 if [ -z "$NOTES" ]; then
     usage_error "--notes is required"
 fi
+if [ -z "$APPCAST" ]; then
+    usage_error "--appcast is required"
+fi
 case "$TAG" in
     -* | *[!A-Za-z0-9._-]*) usage_error "tag must use letters, digits, dots, dashes and underscores only: $TAG" ;;
 esac
@@ -208,6 +319,17 @@ if [ ! -f "$DMG" ]; then
 fi
 if [ ! -f "$NOTES" ]; then
     usage_error "no such notes file: $NOTES"
+fi
+# GitHub renames an asset with other characters, and the feed's link would then lead nowhere.
+case "$(basename "$DMG")" in
+    *[!A-Za-z0-9._+-]*) usage_error "the DMG's name may hold only letters, digits and . _ + - : $(basename "$DMG")" ;;
+esac
+# Installed copies ask for this exact asset name.
+if [ "$(basename "$APPCAST")" != "appcast.xml" ]; then
+    usage_error "--appcast must be a file named appcast.xml: $APPCAST"
+fi
+if [ ! -f "$APPCAST" ]; then
+    usage_error "no such feed file: $APPCAST"
 fi
 if [ -z "$TITLE" ]; then
     TITLE="$TAG"
@@ -224,7 +346,7 @@ if ! command -v gh >/dev/null 2>&1; then
     exit 69
 fi
 if [ "$DRY_RUN" = "0" ]; then
-    for tool in xcrun spctl codesign hdiutil plutil; do
+    for tool in xcrun spctl codesign hdiutil plutil curl; do
         if ! command -v "$tool" >/dev/null 2>&1; then
             echo "error: $tool not found (install the Xcode command line tools)" >&2
             exit 69
@@ -233,7 +355,10 @@ if [ "$DRY_RUN" = "0" ]; then
 fi
 cd "$REPO"
 
-if ! gh auth status >/dev/null 2>&1; then
+# gh reads its token from the keychain and asks GitHub about it, so a dry run only prints this.
+if [ "$DRY_RUN" = "1" ]; then
+    show gh auth status
+elif ! gh auth status >/dev/null 2>&1; then
     echo "error: gh is not logged in to GitHub; run: gh auth login" >&2
     exit 69
 fi
@@ -277,15 +402,18 @@ fi
 echo "publish: notes with SHA-256 written to dist/release-notes-$TAG.md"
 
 verify_dmg "${TAG#v}"
+verify_feed "${TAG#v}"
 
 if ! run git push origin "$TAG"; then
     echo "error: git push origin $TAG failed" >&2
     exit 1
 fi
-if ! run gh release create "$TAG" "$DMG" --title "$TITLE" --notes-file "$NOTES_COPY" --verify-tag; then
+# One command for both files: gh uploads them to a draft and publishes it only then.
+if ! run gh release create "$TAG" "$DMG" "$APPCAST" --title "$TITLE" --notes-file "$NOTES_COPY" --verify-tag --latest; then
     echo "error: gh release create failed; the tag is pushed, so fix the problem and rerun this script" >&2
     exit 1
 fi
+verify_published
 if [ "$DRY_RUN" = "1" ]; then
     echo "publish: dry run; nothing was pushed or published"
 else
