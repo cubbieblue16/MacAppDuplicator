@@ -225,6 +225,26 @@ final class UpdateGateTests: XCTestCase {
         XCTAssertEqual(terminations, 1)
     }
 
+    /// The panel opens after the updater announced its quit and drops it, and nothing else reports afterwards.
+    func testAPanelThatOpensAfterTheUpdaterAnnouncedItsQuitDoesNotLoseTheQuit() async throws {
+        gate.updaterWillRelaunch()
+        modal = true
+        try await settle()
+        XCTAssertEqual(terminations, 0, "the panel is still open")
+        modal = false
+        await waitUntil { self.terminations == 1 }
+        XCTAssertEqual(terminations, 1)
+    }
+
+    func testAnAbortCancelsTheRepeatOfTheUpdatersQuit() async throws {
+        gate.updaterWillRelaunch()
+        gate.updaterDidAbort()
+        let checks = modalChecks
+        try await settle()
+        XCTAssertEqual(terminations, 0)
+        XCTAssertEqual(modalChecks, checks, "the gate did not look again")
+    }
+
     func testNothingIsReCheckedWhenNothingIsPending() async throws {
         modal = true
         gate.becameIdle()

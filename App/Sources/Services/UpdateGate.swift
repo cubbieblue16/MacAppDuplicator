@@ -93,10 +93,12 @@ final class UpdateGate {
         return true
     }
 
-    /// AppKit drops a quit that arrives during a modal session without asking the delegate, so the gate repeats it.
+    /// AppKit drops a quit that arrives during a modal session without asking the delegate, and a panel can open
+    /// before that quit gets here. So the gate always looks after the next pause: if the app is still there and idle,
+    /// it repeats the quit.
     func updaterWillRelaunch() {
         isUpdaterQuitting = true
-        checkAgainWhileModal()
+        checkAfterSettling()
     }
 
     /// The update ended on an error: no quit of the updater's is coming, and the block it handed over is dead.

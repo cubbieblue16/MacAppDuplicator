@@ -41,7 +41,7 @@ struct SidebarView: View {
         }
     }
 
-    static let updateWaitingText = "Update ready. It installs when the current work is finished and open sheets are closed."
+    static let updateWaitingText = "Update ready. It installs when the current work is finished and open dialogs and file windows are closed."
 
     private var updateWaitingBanner: some View {
         HStack(spacing: 8) {

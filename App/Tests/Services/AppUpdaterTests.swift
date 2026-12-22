@@ -71,6 +71,6 @@ final class AppUpdaterTests: XCTestCase {
 
     func testWaitingBannerWording() {
         XCTAssertEqual(SidebarView.updateWaitingText,
-                       "Update ready. It installs when the current work is finished and open sheets are closed.")
+                       "Update ready. It installs when the current work is finished and open dialogs and file windows are closed.")
     }
 }

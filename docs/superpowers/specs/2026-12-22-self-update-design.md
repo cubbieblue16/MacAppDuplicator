@@ -58,7 +58,7 @@ Sparkle's standard window: the new version number, the installed version number,
 
 macOS asks for an administrator password only when the user cannot write to the app or its folder (Source).
 
-If the app is busy (§5.3), a banner at the bottom of the sidebar reads "Update ready. It installs when the current work is finished and open sheets are closed."
+If the app is busy (§5.3), a banner at the bottom of the sidebar reads "Update ready. It installs when the current work is finished and open dialogs and file windows are closed."
 
 ### 3.4 When something goes wrong
 
@@ -137,7 +137,7 @@ The Settings toggle reads `updater.automaticallyChecksForUpdates` and writes it 
 The Known Limitations entry `updates-manual` keeps its place and its id (the count stays 37) and becomes:
 
 - Title: "Updates are installed only when you ask"
-- Detail: "App Duplicator looks for a newer version of itself when you choose Check for Updates…, or once a day if you turn that on in Settings > Updates. It never installs one by itself. It has to be in a folder you can write to, such as Applications; it cannot update itself while running from the disk image. Updating keeps your shortcuts and settings. It does not rebuild your shortcuts. An update you accept waits until running work, such as Rebuild All, an export or a deletion, has finished and open sheets and file panels are closed. Unsaved changes in the shortcut editor are not protected: save them first, or they are lost when the app relaunches, as they are when you quit."
+- Detail: "App Duplicator looks for a newer version of itself when you choose Check for Updates…, or once a day if you turn that on in Settings > Updates. It never installs one by itself. It has to be in a folder you can write to, such as Applications; it cannot update itself while running from the disk image. Updating keeps your shortcuts and settings. It does not rebuild your shortcuts. An update you accept waits until running work, such as Rebuild All, an export or a deletion, has finished and open dialogs and file windows are closed. Unsaved changes in the shortcut editor are not protected: save them first, or they are lost when the app relaunches, as they are when you quit."
 
 The main design document changes where it says the opposite: §2 "Offline by default", the "Sparkle deferred" line in §7, the release bullet in §9 and the matching text in §11.
 
@@ -170,7 +170,7 @@ The rule: **busy** means a tracked operation is running, any window has an attac
 2. Sparkle asks that only once per update (Source), so work that starts in the short time before the quit needs a backstop. `updaterWillRelaunchApplication` marks the coming quit as the updater's. While that mark is set and a tracked operation runs, the app delegate's `applicationShouldTerminate` answers `.terminateCancel`, and the gate calls `NSApp.terminate(nil)` when the app is idle (no work, sheet or modal window). Sparkle's installer waits for the app to exit, however long that takes, so a delayed quit does not break the update (Source).
 3. `updater(_:didAbortWithError:)` drops a held install and the mark, so that a failed update cannot quit the app later. Sparkle calls it when an update session ends with an error, "no update found" and a cancelled authorisation included (Source: `SPUUpdater.m`).
 
-One narrow case remains: a panel opened after `updaterWillRelaunchApplication` but before the quit arrives drops the quit, and the gate then repeats it only at the next end of work or of a sheet.
+A panel can also open after `updaterWillRelaunchApplication` but before the quit arrives, and it drops the quit. So the gate always looks half a second after that call: an app that is still running and idle quits then, and otherwise the gate waits as in 2. Quitting this way does no harm when Sparkle's own quit is merely late, because the installer already has the request to relaunch (Source: `AppInstaller.m`).
 
 `.terminateLater` is not used, because it runs a modal loop while the work being waited for also needs the main thread. An ordinary Quit behaves exactly as it does today.
 

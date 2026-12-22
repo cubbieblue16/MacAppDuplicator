@@ -121,7 +121,7 @@ final class KnownLimitationsTests: XCTestCase {
         XCTAssertEqual(entry.title, "Updates are installed only when you ask")
         let mentions = ["Check for Updates…", "once a day", "Settings > Updates", "never installs one by itself",
                         "folder you can write to", "disk image", "does not rebuild your shortcuts",
-                        "waits until running work", "open sheets and file panels are closed",
+                        "waits until running work", "open dialogs and file windows are closed",
                         "Unsaved changes in the shortcut editor are not protected"]
         for phrase in mentions {
             XCTAssertTrue(entry.detail.contains(phrase), "updates-manual does not mention \"\(phrase)\"")

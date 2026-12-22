@@ -200,7 +200,7 @@ enum KnownLimitations {
         KnownLimitation(
             id: "updates-manual",
             title: "Updates are installed only when you ask",
-            detail: "App Duplicator looks for a newer version of itself when you choose Check for Updates…, or once a day if you turn that on in Settings > Updates. It never installs one by itself. It has to be in a folder you can write to, such as Applications; it cannot update itself while running from the disk image. Updating keeps your shortcuts and settings. It does not rebuild your shortcuts. An update you accept waits until running work, such as Rebuild All, an export or a deletion, has finished and open sheets and file panels are closed. Unsaved changes in the shortcut editor are not protected: save them first, or they are lost when the app relaunches, as they are when you quit."
+            detail: "App Duplicator looks for a newer version of itself when you choose Check for Updates…, or once a day if you turn that on in Settings > Updates. It never installs one by itself. It has to be in a folder you can write to, such as Applications; it cannot update itself while running from the disk image. Updating keeps your shortcuts and settings. It does not rebuild your shortcuts. An update you accept waits until running work, such as Rebuild All, an export or a deletion, has finished and open dialogs and file windows are closed. Unsaved changes in the shortcut editor are not protected: save them first, or they are lost when the app relaunches, as they are when you quit."
         ),
     ]
 }
