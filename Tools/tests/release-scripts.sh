@@ -294,4 +294,156 @@ has pub/dist/release-notes-v9.9.9.md "$SUM" "the SHA-256 section holds shasum -a
 has gh.log "auth status" "publish-release.sh checks gh auth status"
 lacks gh.log "release create" "dry run never calls gh release create"
 
+# --- TOOLS-1: publish-release.sh refuses a DMG that is not notarized, stapled and accepted ---
+# Stand-ins for every tool that would look at the DMG, push or publish. Each logs its call to $STANDIN_LOG;
+# STANDIN_FAIL names the one thing that fails. The git stand-in swallows "push" and hands everything else to the real git.
+# The hdiutil stand-in "mounts" a fake app holding STANDIN_BUNDLE_ID and STANDIN_VERSION, and "detaches" by emptying
+# the mount folder.
+mkdir -p "$T/stand" "$T/stand-tmp"
+REAL_GIT="$(command -v git)"
+cat > "$T/stand/git" <<SH
+#!/bin/sh
+if [ "\$1" = "push" ]; then
+    echo "git \$*" >> "\$STANDIN_LOG"
+    exit 0
+fi
+exec "$REAL_GIT" "\$@"
+SH
+cat > "$T/stand/gh" <<'SH'
+#!/bin/sh
+echo "gh $*" >> "$STANDIN_LOG"
+exit 0
+SH
+cat > "$T/stand/xcrun" <<'SH'
+#!/bin/sh
+echo "xcrun $*" >> "$STANDIN_LOG"
+case "$1 $2 $3" in
+    "stapler validate "*.dmg) [ "$STANDIN_FAIL" != "staple-dmg" ] ;;
+    "stapler validate "*.app) [ "$STANDIN_FAIL" != "staple-app" ] ;;
+    *) exit 1 ;;
+esac
+SH
+cat > "$T/stand/spctl" <<'SH'
+#!/bin/sh
+echo "spctl $*" >> "$STANDIN_LOG"
+case "$1 $2 $3" in
+    "--assess --type open") [ "$STANDIN_FAIL" != "gatekeeper-dmg" ] ;;
+    "--assess --type execute") [ "$STANDIN_FAIL" != "gatekeeper-app" ] ;;
+    *) exit 1 ;;
+esac
+SH
+cat > "$T/stand/codesign" <<'SH'
+#!/bin/sh
+echo "codesign $*" >> "$STANDIN_LOG"
+[ "$STANDIN_FAIL" != "signature" ]
+SH
+cat > "$T/stand/hdiutil" <<'SH'
+#!/bin/sh
+echo "hdiutil $*" >> "$STANDIN_LOG"
+verb="$1"
+shift
+case "$verb" in
+    attach)
+        [ "$STANDIN_FAIL" != "attach" ] || exit 1
+        mp=""
+        while [ $# -gt 0 ]; do
+            [ "$1" != "-mountpoint" ] || mp="$2"
+            shift
+        done
+        [ -d "$mp" ] || exit 1
+        app="$mp/macOS App Duplicator.app"
+        mkdir -p "$app/Contents"
+        cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>$STANDIN_BUNDLE_ID</string>
+<key>CFBundleShortVersionString</key><string>$STANDIN_VERSION</string>
+</dict></plist>
+PLIST
+        [ "$STANDIN_FAIL" != "second-app" ] || mkdir "$mp/Extra.app"
+        if [ "$STANDIN_FAIL" = "linked-app" ]; then
+            rm -rf "$STANDIN_OUTSIDE"
+            mv "$app" "$STANDIN_OUTSIDE"
+            ln -s "$STANDIN_OUTSIDE" "$app"
+        fi
+        ;;
+    detach)
+        case "$1" in
+            */mad-publish.*) rm -rf "$1"/* ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    *) exit 1 ;;
+esac
+SH
+chmod 755 "$T/stand/git" "$T/stand/gh" "$T/stand/xcrun" "$T/stand/spctl" "$T/stand/codesign" "$T/stand/hdiutil"
+
+# publish_standins <failure> <bundle id> <version>: a real (not dry) publish of v9.9.9 against the stand-ins.
+publish_standins() {
+    rm -f "$T/standin.log"
+    env PATH="$T/stand:$PATH" TMPDIR="$T/stand-tmp" STANDIN_LOG="$T/standin.log" STANDIN_FAIL="$1" \
+        STANDIN_BUNDLE_ID="$2" STANDIN_VERSION="$3" STANDIN_OUTSIDE="$T/outside.app" \
+        "$T/pub/Tools/publish-release.sh" v9.9.9 "$T/dummy.dmg" --notes "$T/notes.md"
+}
+
+# detached <label>: whatever was attached was detached, and no mount folder is left behind.
+detached() {
+    if grep -qF "hdiutil attach" "$T/standin.log" && ! grep -qF "hdiutil detach" "$T/standin.log"; then
+        fail "$1 (attached and never detached)"
+    fi
+    if [ -n "$(ls -A "$T/stand-tmp")" ]; then
+        fail "$1 (a mount folder is left in TMPDIR)"
+    fi
+    ok "$1"
+}
+
+# publish_refusal <name> <failure> <bundle id> <version> <error text>
+publish_refusal() {
+    expect_exit 1 "publish-release.sh refuses $1" publish_standins "$2" "$3" "$4"
+    has err "$5" "$1: the refusal names the check"
+    lacks standin.log "git push" "$1: nothing is pushed"
+    lacks standin.log "gh release create" "$1: nothing is published"
+    detached "$1: the volume is detached"
+}
+
+MAD_ID="com.mikekuta.MacAppDuplicator"
+publish_refusal "a DMG that is not stapled" staple-dmg "$MAD_ID" 9.9.9 "the DMG has no stapled notarization ticket"
+publish_refusal "a DMG Gatekeeper rejects" gatekeeper-dmg "$MAD_ID" 9.9.9 "Gatekeeper rejects the DMG"
+publish_refusal "a DMG that does not mount" attach "$MAD_ID" 9.9.9 "could not mount"
+publish_refusal "an app that is not stapled" staple-app "$MAD_ID" 9.9.9 "the app in the DMG has no stapled notarization ticket"
+publish_refusal "an app Gatekeeper rejects" gatekeeper-app "$MAD_ID" 9.9.9 "Gatekeeper rejects the app"
+publish_refusal "a broken app signature" signature "$MAD_ID" 9.9.9 "the app's signature does not verify"
+publish_refusal "a wrong bundle identifier" none com.example.other 9.9.9 "bundle identifier is \"com.example.other\""
+publish_refusal "a version that is not the tag's" none "$MAD_ID" 9.9.8 "version is \"9.9.8\""
+publish_refusal "two apps in the DMG" second-app "$MAD_ID" 9.9.9 "exactly one .app"
+publish_refusal "an app that is a link out of the DMG" linked-app "$MAD_ID" 9.9.9 "symbolic link"
+
+expect_exit 0 "publish-release.sh publishes a DMG that passes every check" publish_standins none "$MAD_ID" 9.9.9
+has standin.log "xcrun stapler validate $T/dummy.dmg" "the DMG's ticket is validated"
+has standin.log "spctl --assess --type open --context context:primary-signature -v $T/dummy.dmg" "Gatekeeper assesses the DMG"
+has standin.log "hdiutil attach -readonly -nobrowse -mountpoint $T/stand-tmp/mad-publish." "the DMG is mounted read-only in a temporary folder"
+has standin.log "spctl --assess --type execute -v" "Gatekeeper assesses the app"
+has standin.log "codesign --verify --deep --strict" "the app's signature is verified"
+has standin.log "git push origin v9.9.9" "then the tag is pushed"
+has standin.log "gh release create v9.9.9" "then the release is created"
+DETACH_LINE="$(grep -nF "hdiutil detach" "$T/standin.log" | head -1 | cut -d: -f1 || true)"
+PUSH_LINE="$(grep -nF "git push" "$T/standin.log" | head -1 | cut -d: -f1 || true)"
+if [ -n "$DETACH_LINE" ] && [ -n "$PUSH_LINE" ] && [ "$DETACH_LINE" -lt "$PUSH_LINE" ]; then
+    ok "the volume is detached before the push"
+else
+    fail "the volume is detached before the push"
+fi
+detached "a successful publish leaves nothing mounted"
+
+# A dry run prints the checks and runs none of them.
+rm -f "$T/trap.log"
+expect_exit 0 "publish-release.sh --dry-run exits 0 with every DMG tool failing" env PATH="$T/trap-xcrun:$T/trap:$T/gh-in:$PATH" "$T/pub/Tools/publish-release.sh" v9.9.9 "$T/dummy.dmg" --notes "$T/notes.md" --dry-run
+if [ -e "$T/trap.log" ]; then fail "dry run calls no stapler, spctl, codesign or hdiutil"; else ok "dry run calls no stapler, spctl, codesign or hdiutil"; fi
+has out "dry-run: xcrun stapler validate $(shown "$T/dummy.dmg")" "dry run prints the DMG ticket check"
+has out "dry-run: spctl --assess --type open --context context:primary-signature -v $(shown "$T/dummy.dmg")" "dry run prints the DMG Gatekeeper check"
+has out "dry-run: hdiutil attach -readonly -nobrowse -mountpoint" "dry run prints the mount"
+has out "dry-run: spctl --assess --type execute -v" "dry run prints the app Gatekeeper check"
+has out "dry-run: codesign --verify --deep --strict" "dry run prints the app signature check"
+has out "com.mikekuta.MacAppDuplicator and version 9.9.9" "dry run prints the identifier and version check"
+
 echo "PASS $N checks"
