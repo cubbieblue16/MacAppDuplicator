@@ -171,7 +171,7 @@ final class HelperEditorPolicyTests: XCTestCase {
         draft.languageCode = " fr "
         draft.newWindowCommand = "  open -na {target}  "
         draft.eraseOnQuit = true
-        let saved = HelperEditorPolicy.saveConfig(draft: draft)
+        let saved = HelperEditorPolicy.saveConfig(draft: draft, saved: appConfig(dataMode: .disabled))
         XCTAssertEqual(saved.languageCode, "fr")
         XCTAssertEqual(saved.newWindowCommand, "open -na {target}")
         XCTAssertFalse(saved.eraseOnQuit, "erase never runs while data separation is disabled")
@@ -180,7 +180,7 @@ final class HelperEditorPolicyTests: XCTestCase {
         blank.languageCode = "   "
         blank.newWindowCommand = "   "
         blank.eraseOnQuit = true
-        let savedBlank = HelperEditorPolicy.saveConfig(draft: blank)
+        let savedBlank = HelperEditorPolicy.saveConfig(draft: blank, saved: appConfig())
         XCTAssertNil(savedBlank.languageCode)
         XCTAssertNil(savedBlank.newWindowCommand)
         XCTAssertTrue(savedBlank.eraseOnQuit)
@@ -188,7 +188,22 @@ final class HelperEditorPolicyTests: XCTestCase {
         var web = makeWebConfig()
         web.languageCode = " fr "
         web.eraseOnQuit = true
-        XCTAssertEqual(HelperEditorPolicy.saveConfig(draft: web), web)
+        XCTAssertEqual(HelperEditorPolicy.saveConfig(draft: web, saved: makeWebConfig()), web)
+    }
+
+    func testSaveConfigKeepsTheSlugBundleIdentifierAndDataFolderOnARename() {
+        var saved = appConfig()
+        saved.dataPath = "/Users/someone/data"
+        var draft = saved
+        draft.name = "  Another Name "
+        // A stale or re-slugged draft: saveConfig must not take either from it.
+        draft.slug = "another-name"
+        draft.bundleIdentifier = ShortcutConfig.bundleIdentifier(forSlug: draft.slug)
+        let config = HelperEditorPolicy.saveConfig(draft: draft, saved: saved)
+        XCTAssertEqual(config.name, "Another Name")
+        XCTAssertEqual(config.slug, saved.slug)
+        XCTAssertEqual(config.bundleIdentifier, saved.bundleIdentifier)
+        XCTAssertEqual(config.dataPath, saved.dataPath)
     }
 
     func testNewWindowNoteSaysWhyTheItemIsHidden() {

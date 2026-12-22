@@ -321,7 +321,7 @@ final class AppState {
         do {
             let url = try builder.duplicate(
                 record: record, newName: newName, in: record.bundleURL.deletingLastPathComponent(),
-                takenSlugs: SlugAllocator.takenSlugs(in: library.records))
+                takenSlugs: SlugAllocator.takenSlugs(in: library.records), dataPathsInUse: dataPathsInUse(), home: home)
             await library.rescan()
             select(url)
         } catch {
@@ -503,8 +503,8 @@ final class AppState {
         return .available(folder: folder, outsideDataRoot: !CanonicalPath(folder.path).isInside(dataRoot))
     }
 
-    /// The data folder of every scanned shortcut except `bundleURL`.
-    private func dataPathsInUse(excluding bundleURL: URL?) -> [String] {
+    /// The data folder of every scanned shortcut except `bundleURL` (nil leaves none out).
+    func dataPathsInUse(excluding bundleURL: URL? = nil) -> [String] {
         let excluded = bundleURL?.standardizedFileURL.path
         return library.records
             .filter { $0.bundleURL.standardizedFileURL.path != excluded }

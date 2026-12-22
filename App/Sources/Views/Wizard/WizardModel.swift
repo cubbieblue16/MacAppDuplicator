@@ -118,6 +118,12 @@ final class WizardModel {
     /// Slugs the library already uses (`SlugAllocator.takenSlugs(in:)`); `slug` steps around them (final review M6).
     private let takenSlugs: Set<String>
 
+    /// Data folders the library's shortcuts use (`AppState.dataPathsInUse(excluding:)`); `slug` steps around the slugs
+    /// whose default folder is one of them.
+    private let dataPathsInUse: [String]
+
+    private let home: URL
+
     private let iconFetcher: any WebIconFetching
 
     /// Maps a preset's `userAgent` string to a preset value; the sheet passes `ProfilesModel.userAgentPreset(for:)`.
@@ -125,6 +131,8 @@ final class WizardModel {
 
     init(prefillTarget: URL? = nil,
          takenSlugs: Set<String> = [],
+         dataPathsInUse: [String] = [],
+         home: URL = FileManager.default.homeDirectoryForCurrentUser,
          profileLookup: @escaping @MainActor (String) -> AppProfile? = { _ in nil },
          webAppPresets: [WebAppPreset] = [],
          webDataStoreID: UUID = UUID(),
@@ -132,6 +140,8 @@ final class WizardModel {
          userAgentResolver: @escaping @MainActor (WebAppPreset) -> UserAgentPreset = { _ in .safari }) {
         self.profileLookup = profileLookup
         self.takenSlugs = takenSlugs
+        self.dataPathsInUse = dataPathsInUse
+        self.home = home
         self.webAppPresets = webAppPresets
         self.webDataStoreID = webDataStoreID
         self.iconFetcher = iconFetcher
@@ -163,7 +173,8 @@ final class WizardModel {
     /// The slug the new shortcut gets: the name's slug, or its first free `-2`, `-3`, … variant. Its bundle id and
     /// default data folder follow it.
     var slug: String {
-        SlugAllocator.uniqueSlug(proposed: ShortcutConfig.slug(for: name.trimmingCharacters(in: .whitespaces)), taken: takenSlugs)
+        SlugAllocator.uniqueSlug(
+            proposed: ShortcutConfig.slug(for: name.trimmingCharacters(in: .whitespaces)), taken: takenSlugs, dataPathsInUse: dataPathsInUse, home: home)
     }
 
     /// The installed apps the target step shows for `query`: all of them while it is empty, else the names that

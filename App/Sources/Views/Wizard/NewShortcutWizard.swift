@@ -69,6 +69,8 @@ struct NewShortcutWizard: View {
             isSetUp = true
             model = WizardModel(prefillTarget: appState.wizardPrefillTarget,
                                 takenSlugs: SlugAllocator.takenSlugs(in: appState.library.records),
+                                dataPathsInUse: appState.dataPathsInUse(),
+                                home: appState.home,
                                 profileLookup: { [appState] in appState.profile(forBundleIdentifier: $0) },
                                 webAppPresets: appState.profiles.webAppPresets,
                                 userAgentResolver: { ProfilesModel.userAgentPreset(for: $0) })

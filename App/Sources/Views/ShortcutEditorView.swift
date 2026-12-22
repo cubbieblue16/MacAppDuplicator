@@ -169,15 +169,9 @@ struct ShortcutEditorView: View {
             // Keeps the slug and bundle identifier on a rename, so a command's own HOME does not move.
             config = LauncherEditorPolicy.saveConfig(draft: draft, saved: record.config)
         } else {
-            config.name = config.name.trimmingCharacters(in: .whitespaces)
-            if config.name != record.config.name {
-                // Final review M6: a rename steps around the slugs the other shortcuts use (this one's own stays free).
-                config.slug = SlugAllocator.uniqueSlug(proposed: ShortcutConfig.slug(for: config.name),
-                                                       taken: SlugAllocator.takenSlugs(in: appState.library.records, excluding: record.bundleURL))
-                config.bundleIdentifier = ShortcutConfig.bundleIdentifier(forSlug: config.slug)
-            }
-            // Trims the language code and the New Window command, and drops an Erase on quit that could never run.
-            config = HelperEditorPolicy.saveConfig(draft: config)
+            // Keeps the slug and bundle identifier on a rename, so they stay with the data folder. Trims the text fields
+            // and drops an Erase on quit that could never run.
+            config = HelperEditorPolicy.saveConfig(draft: draft, saved: record.config)
         }
         Task {
             // The written config can differ from the draft (trimmed name, a nil data path resolved to the default,
