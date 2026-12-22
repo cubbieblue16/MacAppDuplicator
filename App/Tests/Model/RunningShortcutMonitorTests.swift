@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Synchronization
 import XCTest
 @testable import DuplicatorCore
@@ -57,6 +57,50 @@ final class RunningShortcutMonitorTests: XCTestCase {
         XCTAssertTrue(monitor.isRunning(bundleURL: URL(fileURLWithPath: "/x/Chat Work.app"), bundleIdentifier: "com.mikekuta.AppDuplicator.Chat-Work"))
         XCTAssertFalse(monitor.isRunning(bundleURL: URL(fileURLWithPath: "/x/Other.app"), bundleIdentifier: "com.mikekuta.appduplicator.other"))
         XCTAssertFalse(monitor.isRunning(bundleURL: URL(fileURLWithPath: "/x/Chat Work.app")), "without an identifier only the path probe counts")
+    }
+
+    /// The live lookup, on a process this test starts from a bundle that it then renames.
+    @MainActor
+    func testAProcessIsFoundInItsBundleAfterARename() throws {
+        let dir = try makeAppTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let bundle = dir.appending(path: "Helper.app", directoryHint: .isDirectory)
+        let macOS = bundle.appending(path: "Contents/MacOS", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/cat"), to: macOS.appending(path: "Helper"))
+        // macOS stops a copy of a system program that keeps Apple's signature.
+        try Signer().sign(bundle: macOS.appending(path: "Helper"), identity: nil)
+        let process = Process()
+        process.executableURL = macOS.appending(path: "Helper")
+        let input = Pipe()
+        let output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        try process.run()
+        defer {
+            try? input.fileHandleForWriting.close()
+            process.waitUntilExit()
+        }
+        // macOS kills a process whose bundle moves while it starts, so wait until it answers.
+        try input.fileHandleForWriting.write(contentsOf: Data("ready\n".utf8))
+        XCTAssertEqual(output.fileHandleForReading.availableData, Data("ready\n".utf8))
+        let renamed = dir.appending(path: "Renamed.app", directoryHint: .isDirectory)
+        try FileManager.default.moveItem(at: bundle, to: renamed)
+
+        let monitor = RunningShortcutMonitor(probe: { [] }, identifierProbe: { [] }, applicationProbe: { _ in false })
+        XCTAssertEqual(monitor.liveState(bundleURL: renamed, bundleIdentifier: "x"), .running)
+        XCTAssertEqual(monitor.liveState(bundleURL: dir.appending(path: "Rename.app"), bundleIdentifier: "x"), .notRunning)
+    }
+
+    /// The live lookup by bundle identifier, on the only application the test may rely on: its own host.
+    @MainActor
+    func testTheHostApplicationIsFoundByItsIdentifierInAnyCase() throws {
+        let host = try XCTUnwrap(NSRunningApplication.current.bundleIdentifier)
+        let monitor = RunningShortcutMonitor(probe: { [] }, identifierProbe: { [] }, executableProbe: { [] })
+        let bundle = URL(fileURLWithPath: "/x/Host.app")
+        XCTAssertEqual(monitor.liveState(bundleURL: bundle, bundleIdentifier: host), .running)
+        XCTAssertEqual(monitor.liveState(bundleURL: bundle, bundleIdentifier: host.uppercased()), .running)
+        XCTAssertEqual(monitor.liveState(bundleURL: bundle, bundleIdentifier: host + ".none"), .notRunning)
     }
 
     @MainActor

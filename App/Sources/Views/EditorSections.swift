@@ -134,6 +134,12 @@ struct LaunchSection: View {
     @State private var pendingErase: PendingErase?
     /// Why Erase on quit stayed off or was turned off; cleared when the folder, the data mode or the toggle changes.
     @State private var eraseMessage: String?
+    /// A repair of the data folder that passed every check, waiting for the user's confirmation.
+    @State private var pendingRepair: DataFolderRepairPolicy.Repair?
+    /// True while a repair is being checked or carried out.
+    @State private var isRepairing = false
+    /// Set after a repair; cleared when the folder, the data mode or the toggle changes.
+    @State private var repairedMessage: String?
 
     /// Erase on quit for a folder outside App Duplicator's data folder, waiting for the confirmation.
     private struct PendingErase {
@@ -174,6 +180,7 @@ struct LaunchSection: View {
                         draft.eraseOnQuit = false
                     }
                     eraseMessage = nil
+                    repairedMessage = nil
                 }
             )) {
                 Text("Auto").tag(DataMode.auto)
@@ -213,8 +220,12 @@ struct LaunchSection: View {
                 }
                 if draft.dataMode == .disabled {
                     Label(HelperEditorPolicy.disabledDataMessage, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+                } else if let message = DataFolderRepairPolicy.offerMessage(for: record, draft: draft, eraseMessage: eraseMessage, home: home) {
+                    repairRow(message)
                 } else if let eraseMessage {
                     Label(eraseMessage, systemImage: "xmark.octagon").font(.caption).foregroundStyle(.red)
+                } else if let repairedMessage {
+                    Label(repairedMessage, systemImage: "checkmark.circle").font(.caption).foregroundStyle(.secondary)
                 }
             }
             Picker("Appearance", selection: $draft.appearance) {
@@ -241,6 +252,60 @@ struct LaunchSection: View {
         }
     }
 
+    /// The refusal of a folder marked for another shortcut, with Repair… beside it. A repair saves the shortcut, so it
+    /// waits until there is nothing unsaved in the editor.
+    @ViewBuilder private func repairRow(_ message: String) -> some View {
+        let hasChanges = draft != record.config
+        HStack {
+            Label(message, systemImage: "xmark.octagon").font(.caption).foregroundStyle(.red)
+            Spacer()
+            Button(DataFolderRepairPolicy.buttonTitle) { askToRepair() }
+                .disabled(hasChanges || isRepairing)
+        }
+        .alert(
+            DataFolderRepairPolicy.confirmationTitle,
+            isPresented: Binding(get: { pendingRepair != nil }, set: { if !$0 { pendingRepair = nil } }),
+            presenting: pendingRepair
+        ) { repair in
+            Button(DataFolderRepairPolicy.confirmButton) { confirmRepair(repair) }
+            Button("Cancel", role: .cancel) {}
+        } message: { repair in
+            Text(verbatim: DataFolderRepairPolicy.confirmationMessage(for: repair))
+        }
+        if hasChanges {
+            Label(DataFolderRepairPolicy.saveFirstMessage, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    /// Checks whether the folder can be repaired: asks for the confirmation, or `AppState` shows why not.
+    private func askToRepair() {
+        isRepairing = true
+        Task {
+            pendingRepair = await appState.dataFolderRepair(for: record)
+            isRepairing = false
+        }
+    }
+
+    private func confirmRepair(_ repair: DataFolderRepairPolicy.Repair) {
+        let before = record.config
+        isRepairing = true
+        Task {
+            let isRepaired = await appState.repairDataFolder(repair)
+            // The written config can differ from the draft, as after Save. An edit made meanwhile is kept, but never with
+            // Erase on quit on: turning it on goes through its own check again.
+            if draft == before, let saved = appState.selectedRecord, saved.config.bundleIdentifier == before.bundleIdentifier {
+                draft = saved.config
+            } else if isRepaired {
+                draft.eraseOnQuit = false
+            }
+            if isRepaired {
+                eraseMessage = nil
+                repairedMessage = DataFolderRepairPolicy.repairedMessage
+            }
+            isRepairing = false
+        }
+    }
+
     private func chooseDataFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -263,6 +328,7 @@ struct LaunchSection: View {
     private func useDataPath(_ path: String?, home: URL) {
         dataFolderError = nil
         eraseMessage = nil
+        repairedMessage = nil
         guard draft.eraseOnQuit else {
             draft.dataPath = path
             return
@@ -283,6 +349,7 @@ struct LaunchSection: View {
     /// Turning the toggle off always works; turning it on follows `HelperEditorPolicy.eraseCheck(for:home:)`.
     private func setEraseOnQuit(_ isOn: Bool, home: URL) {
         eraseMessage = nil
+        repairedMessage = nil
         guard isOn else {
             draft.eraseOnQuit = false
             return

@@ -81,6 +81,21 @@ final class ShortcutLibrary {
         if generation == scanGeneration { isScanning = false }
     }
 
+    /// A scan of the current library folders for one caller, which must not act on `records`: those can be older than the
+    /// disk while a rescan runs, and a superseded rescan is dropped. Publishes nothing.
+    func freshScan() async -> ScanResult {
+        let folders = settings.allLibraryFolders
+        let trust = settings.scanTrust
+        let scanner = scanner
+        return await Task.detached(priority: .userInitiated) { scanner.scan(folders: folders, trust: trust) }.value
+    }
+
+    /// `isRunning(_:)`, and also reads the processes now: the published paths lag a launch by a second or more, and do
+    /// not include every helper.
+    func liveState(of record: ShortcutRecord) -> RunningShortcutMonitor.LiveState {
+        isRunning(record) ? .running : monitor.liveState(bundleURL: record.bundleURL, bundleIdentifier: record.config.bundleIdentifier)
+    }
+
     func isRunning(_ record: ShortcutRecord) -> Bool {
         monitor.isRunning(bundleURL: record.bundleURL, bundleIdentifier: record.config.kind == .webApp ? record.config.bundleIdentifier : nil)
     }

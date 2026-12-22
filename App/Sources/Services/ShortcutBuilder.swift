@@ -64,15 +64,18 @@ struct ShortcutBuilder: Sendable {
     /// `AppSettings.installToken`, stamped into every bundle this builder writes so a later scan reads it as this
     /// install's own (security C3); nil writes no token.
     let installToken: String?
+    /// The home folder data folders are resolved and checked against.
+    let home: URL
     // FileManager is not Sendable, so it is not a stored property of this Sendable struct (Rebuild All runs the
     // builder in a detached task). Nothing ever set it; every use reads the shared instance.
     var fileManager: FileManager { .default }
 
-    init(launcherBinary: URL, webShellBinary: URL, signingIdentity: String?, installToken: String? = nil) {
+    init(launcherBinary: URL, webShellBinary: URL, signingIdentity: String?, installToken: String? = nil, home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         self.launcherBinary = launcherBinary
         self.webShellBinary = webShellBinary
         self.signingIdentity = signingIdentity
         self.installToken = installToken
+        self.home = home
     }
 
     /// Writes `<name>.app` into `directory`. Throws `alreadyExists` rather than replacing a bundle it did not make.
@@ -100,7 +103,7 @@ struct ShortcutBuilder: Sendable {
     /// The data folder of an erase-on-quit shortcut must pass `DataPathRules`, or the rewrite throws and the bundle stays as it was.
     func regenerate(record: ShortcutRecord, config: ShortcutConfig, webIconData: Data? = nil) throws -> URL {
         let directory = record.bundleURL.deletingLastPathComponent()
-        let newURL = directory.appending(path: "\(ShortcutConfig.fileSystemName(for: config.name)).app", directoryHint: .isDirectory)
+        let newURL = Self.regeneratedURL(record: record, config: config)
         if newURL.standardizedFileURL != record.bundleURL.standardizedFileURL, fileManager.fileExists(atPath: newURL.path) {
             throw BuilderError.alreadyExists(newURL)
         }
@@ -109,6 +112,12 @@ struct ShortcutBuilder: Sendable {
             try fileManager.removeItem(at: record.bundleURL)
         }
         return written
+    }
+
+    /// Where `regenerate` writes the bundle: beside the old one, named after the shortcut.
+    static func regeneratedURL(record: ShortcutRecord, config: ShortcutConfig) -> URL {
+        record.bundleURL.deletingLastPathComponent()
+            .appending(path: "\(ShortcutConfig.fileSystemName(for: config.name)).app", directoryHint: .isDirectory)
     }
 
     /// A new shortcut with the same target and launch settings, its own slug, bundle id and default data folder.
@@ -213,7 +222,6 @@ struct ShortcutBuilder: Sendable {
         record: ShortcutRecord, removeData: Bool, libraryFolders: [URL] = [], otherRecordDataPaths: [String] = [], shortcutBundles: [URL] = []
     ) throws -> [URL] {
         var dataFolder: URL?
-        let home = fileManager.homeDirectoryForCurrentUser
         if removeData, record.config.dataMode != .disabled, let dataPath = record.config.effectiveDataPath(home: home) {
             dataFolder = try DataPathGuard.validate(
                 dataPath: dataPath, targetPath: record.config.targetPath, outputFolder: record.bundleURL.deletingLastPathComponent(),
@@ -290,7 +298,6 @@ struct ShortcutBuilder: Sendable {
         case .app:
             break
         }
-        let home = fileManager.homeDirectoryForCurrentUser
         var config = config.resolvingDefaultDataPath(home: home)
         // Defense in depth for configs that skipped the editor's pick-time check (Trust and Rebuild, a hand-edited
         // MADConfig). Shape rules only: the folder may not exist yet and the owner marker is written at first launch.

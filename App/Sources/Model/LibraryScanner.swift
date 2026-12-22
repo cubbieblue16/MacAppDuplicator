@@ -4,6 +4,10 @@ import Foundation
 struct ScanResult: Sendable {
     var records: [ShortcutRecord] = []
     var warnings: [String] = []
+    /// Everything the scan passed over without a warning although a shortcut could be in it: library folders that are
+    /// missing or cannot be read, and apps whose `MADConfig` is not a dictionary. The sidebar shows none of these; a
+    /// caller that must know the scan saw every shortcut (`DataFolderRepairPolicy`) requires this to be empty.
+    var skipped: [URL] = []
 }
 
 /// What `LibraryScanner` compares each bundle against to decide its provenance (security C3). The default trusts
@@ -20,11 +24,14 @@ struct LibraryScanner: Sendable {
     enum ScanError: Error, LocalizedError {
         case notAShortcut(URL)
         case unreadableInfoPlist(URL)
+        /// `MADConfig` is there but is not a dictionary.
+        case damagedConfig(URL)
 
         var errorDescription: String? {
             switch self {
             case .notAShortcut(let url): "\(url.lastPathComponent) has no \(ShortcutConfig.infoPlistKey) entry."
             case .unreadableInfoPlist(let url): "\(url.lastPathComponent) has no readable Info.plist."
+            case .damagedConfig(let url): "\(url.lastPathComponent) has a damaged \(ShortcutConfig.infoPlistKey) entry."
             }
         }
     }
@@ -38,11 +45,15 @@ struct LibraryScanner: Sendable {
             let folderPath = folder.standardizedFileURL.path
             guard seen.insert(folderPath).inserted else { continue }
             guard let entries = try? fileManager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else {
-                continue // a missing or unreadable library folder is not a warning (spec: user-added folders may be on unmounted volumes)
+                // A missing or unreadable library folder is not a warning (spec: user-added folders may be on unmounted volumes).
+                result.skipped.append(folder)
+                continue
             }
-            for entry in entries where entry.pathExtension == "app" {
+            for entry in entries where entry.pathExtension.lowercased() == "app" {
                 do {
                     result.records.append(try Self.record(forBundleAt: entry, fileManager: fileManager, trust: trust))
+                } catch ScanError.damagedConfig {
+                    result.skipped.append(entry)
                 } catch ScanError.notAShortcut {
                     continue // an ordinary app in the folder
                 } catch {
@@ -54,9 +65,9 @@ struct LibraryScanner: Sendable {
         return result
     }
 
-    /// Reads one bundle. Throws `ScanError.notAShortcut` for apps without `MADConfig`, `ScanError.unreadableInfoPlist`
-    /// when Info.plist is missing or malformed, and whatever `ShortcutConfig(plistDictionary:)` throws when the
-    /// config no longer decodes. `trust` decides `provenance`; the default trusts nothing.
+    /// Reads one bundle. Throws `ScanError.notAShortcut` for apps without `MADConfig`, `ScanError.damagedConfig` when it is
+    /// not a dictionary, `ScanError.unreadableInfoPlist` when Info.plist is missing or malformed, and whatever
+    /// `ShortcutConfig(plistDictionary:)` throws when the config no longer decodes. `trust` decides `provenance`; the default trusts nothing.
     static func record(forBundleAt bundleURL: URL, fileManager: FileManager = .default, trust: ScanTrust = ScanTrust()) throws -> ShortcutRecord {
         let infoURL = bundleURL.appending(path: "Contents/Info.plist", directoryHint: .notDirectory)
         guard let data = fileManager.contents(atPath: infoURL.path),
@@ -64,7 +75,7 @@ struct LibraryScanner: Sendable {
             throw ScanError.unreadableInfoPlist(bundleURL)
         }
         guard let rawConfig = info[ShortcutConfig.infoPlistKey] as? [String: Any] else {
-            throw ScanError.notAShortcut(bundleURL)
+            throw info[ShortcutConfig.infoPlistKey] == nil ? ScanError.notAShortcut(bundleURL) : ScanError.damagedConfig(bundleURL)
         }
         let config = try ShortcutConfig(plistDictionary: rawConfig)
         let engineVersion = info[ShortcutConfig.engineVersionInfoPlistKey] as? Int ?? 0
