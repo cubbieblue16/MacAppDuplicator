@@ -70,6 +70,15 @@ targets:
         NSHighResolutionCapable: true
         NSSupportsAutomaticTermination: false
         NSSupportsSuddenTermination: false
+        # Self-update (docs/superpowers/specs/2026-12-22-self-update-design.md §4.2). UpdateConfigurationTests pins every
+        # value. The feed address and the public key are compiled into each version: a wrong one cannot be repaired by an
+        # update. The key is the public half; the private one is only in the owner's keychain.
+        SUFeedURL: "https://github.com/cubbieblue16/MacAppDuplicator/releases/latest/download/appcast.xml"
+        SUPublicEDKey: "ans0UTnfFf/uqXuPMwcccSk6uf0vjZ96OkcCpS43eFc="
+        SUEnableAutomaticChecks: false
+        SUAllowsAutomaticUpdates: false
+        SUEnableSystemProfiling: false
+        SUVerifyUpdateBeforeExtraction: true
     postBuildScripts:
       - name: Embed Launcher
         shell: /bin/bash

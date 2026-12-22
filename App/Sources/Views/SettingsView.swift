@@ -4,6 +4,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(AppState.self) private var appState
+    @Environment(AppUpdater.self) private var updater
 
     var body: some View {
         TabView {
@@ -15,6 +16,8 @@ struct SettingsView: View {
                 .tabItem { Label("Data", systemImage: "folder.badge.gearshape") }
             ProfilesSettingsTab(settings: appState.settings, profiles: appState.profiles)
                 .tabItem { Label("Profiles", systemImage: "checkmark.shield") }
+            UpdatesSettingsTab(updater: updater)
+                .tabItem { Label("Updates", systemImage: "arrow.down.circle") }
         }
         .frame(width: 560, height: 400)
         .padding()
@@ -159,5 +162,35 @@ private struct ProfilesSettingsTab: View {
                 .font(.caption).foregroundStyle(.secondary)
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct UpdatesSettingsTab: View {
+    let updater: AppUpdater
+    @State private var automaticallyChecks = false
+
+    var body: some View {
+        Form {
+            Toggle("Automatically check for updates", isOn: $automaticallyChecks)
+            Text("When this is on, App Duplicator asks GitHub once a day whether a newer version exists. It never downloads or installs one until you click Install. When it is off, it looks only when you choose Check for Updates….")
+                .font(.caption).foregroundStyle(.secondary)
+            LabeledContent("Version", value: Self.runningVersion)
+            HStack {
+                Spacer()
+                Button("Check Now") { updater.checkForUpdates() }
+                    .disabled(!updater.canCheckForUpdates)
+            }
+        }
+        .formStyle(.grouped)
+        // Sparkle stores the setting; the switch only shows it and passes on a change.
+        .onAppear { automaticallyChecks = updater.automaticallyChecks }
+        .onChange(of: automaticallyChecks) { updater.automaticallyChecks = automaticallyChecks }
+    }
+
+    /// The running version and build, for example "0.9.0 (14)".
+    private static var runningVersion: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+        return "\(version) (\(build))"
     }
 }

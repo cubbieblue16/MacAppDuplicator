@@ -1,7 +1,8 @@
 import Foundation
 
-/// The GitHub addresses behind Help → Check for Updates… (spec §7: Sparkle is deferred; releases are notarized DMGs on
-/// GitHub Releases). Nothing here touches the network; the menu item hands the URL to the default browser.
+/// The GitHub addresses behind Help → App Duplicator Releases, the manual route when an in-app update (`AppUpdater`)
+/// cannot install; releases are notarized DMGs on GitHub Releases. Nothing here touches the network; the menu item hands
+/// the URL to the default browser.
 enum ReleaseLinks {
     static let repository: URL = gitHub(path: "/cubbieblue16/MacAppDuplicator")
     static let latestRelease: URL = gitHub(path: "/cubbieblue16/MacAppDuplicator/releases/latest")
