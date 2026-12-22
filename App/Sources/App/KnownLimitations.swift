@@ -13,8 +13,8 @@ struct KnownLimitation: Identifiable, Hashable {
 /// the five launcher limits (terminal AppleScript, terminal shell history, no running state for files or commands,
 /// Ghostty path). Phase 6 adds the seven helper limits (running until the helper exits, erase confirmation and refusals,
 /// AppleLanguages, colour menu bar icon, New Window command, System Launch helper, macOS 27 menu bar managers).
-/// Phase 7 adds the manual-updates limit (the app never updates itself; Help > Check for Updates… opens the GitHub
-/// releases page). Shown in the Known Limitations window and linked from the wizard's compatibility line.
+/// Phase 7 added the updates limit (`updates-manual`); since self-update the app installs a newer version only when
+/// asked. Shown in the Known Limitations window and linked from the wizard's compatibility line.
 enum KnownLimitations {
     static let all: [KnownLimitation] = [
         KnownLimitation(
@@ -199,8 +199,8 @@ enum KnownLimitations {
         ),
         KnownLimitation(
             id: "updates-manual",
-            title: "App Duplicator does not update itself",
-            detail: "App Duplicator never checks for a newer version of itself, and nothing runs in the background to look for one. Help > Check for Updates… opens the GitHub releases page in your browser; to update, download the new .dmg, open it and drag the app over the copy you already have. Your shortcuts and the app's settings are kept."
+            title: "Updates are installed only when you ask",
+            detail: "App Duplicator looks for a newer version of itself when you choose Check for Updates…, or once a day if you turn that on in Settings > Updates. It never installs one by itself. It has to be in a folder you can write to, such as Applications; it cannot update itself while running from the disk image. Updating keeps your shortcuts and settings. It does not rebuild your shortcuts. An update you accept waits until running work, such as Rebuild All, an export or a deletion, has finished and open sheets are closed. Unsaved changes in the shortcut editor are not protected: save them first, or they are lost when the app relaunches, as they are when you quit."
         ),
     ]
 }

@@ -35,6 +35,7 @@ final class KnownLimitationsTests: XCTestCase {
             ("push-notification clicks may front the wrong instance", "notifications", "wrong copy"),
             ("HOME override gives no separate Keychain or macOS user", "keychain", "Keychain"),
             ("sandboxed apps stay in their system container", "sandboxed-apps", "container"),
+            ("updates are installed only when asked", "updates-manual", "only when you ask"),
         ]
         let byID = Dictionary(KnownLimitations.all.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for topic in topics {
@@ -110,6 +111,20 @@ final class KnownLimitationsTests: XCTestCase {
             for phrase in topic.mentions {
                 XCTAssertTrue("\(entry.title) \(entry.detail)".contains(phrase), "\(topic.id) does not mention \"\(phrase)\"")
             }
+        }
+    }
+
+    /// Self-update (design 2026-12-22-self-update, 4.4): updates are installed only when asked, wait for running work
+    /// and open sheets, and do not protect unsaved editor changes.
+    func testUpdatesEntryStatesItsPoint() throws {
+        let entry = try XCTUnwrap(KnownLimitations.all.first { $0.id == "updates-manual" }, "no entry updates-manual")
+        XCTAssertEqual(entry.title, "Updates are installed only when you ask")
+        let mentions = ["Check for Updates…", "once a day", "Settings > Updates", "never installs one by itself",
+                        "folder you can write to", "disk image", "does not rebuild your shortcuts",
+                        "waits until running work", "open sheets are closed",
+                        "Unsaved changes in the shortcut editor are not protected"]
+        for phrase in mentions {
+            XCTAssertTrue(entry.detail.contains(phrase), "updates-manual does not mention \"\(phrase)\"")
         }
     }
 
