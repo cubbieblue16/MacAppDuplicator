@@ -2,7 +2,8 @@
 // Usage: xcrun swift Tools/verify-appcast.swift --appcast <xml> --dmg <dmg> --public-key <base64>
 //            --version <0.9.0> --build <12> --url <https url> [--previous <xml>]
 // Sparkle's generate_appcast exits 0 when it signs with the wrong key (the item is left unsigned) and when the build
-// number did not change (it overwrites the previous item). This is what catches both before a release is published.
+// number did not change (it overwrites the previous item), and it drops old items past --maximum-versions. This is
+// what catches all three before a release is published.
 // Exit status: 0 the feed is right, 1 a check failed (one line names it), 64 bad arguments.
 import CryptoKit
 import Foundation
@@ -15,7 +16,8 @@ let usage = """
 
     Fails unless exactly one item of the feed has this build and no item a higher one; that item has this version,
     URL and the DMG's length; its sparkle:edSignature verifies over the DMG with the public key; every build in
-    --previous is lower; and every enclosure URL is a release download of cubbieblue16/MacAppDuplicator.
+    --previous is lower and is still in the feed with the same enclosure URL, length and signature; and every
+    enclosure URL is a release download of cubbieblue16/MacAppDuplicator.
     """
 
 struct CheckFailure: Error {
@@ -217,10 +219,29 @@ func check(_ arguments: Arguments) throws {
 
     if let previous = arguments.previous {
         let (_, old) = try readFeed(previous, called: "the previous feed")
+        var oldBuilds: [UInt64] = []
         for item in old {
             let build = try item.build()
             try require(arguments.build > build,
                         "build \(arguments.build) is not higher than build \(build) in the previous feed")
+            try require(!oldBuilds.contains(build), "the previous feed has more than one item with build \(build)")
+            oldBuilds.append(build)
+        }
+        // Every older release stays, exactly as published: installed copies on an older macOS still need it.
+        for (item, build) in zip(old, oldBuilds) {
+            let kept = try items.filter { try $0.build() == build }
+            try require(kept.count == 1,
+                        "the feed has \(kept.count) items with build \(build) from the previous feed, not exactly one")
+            try require(item.enclosures.count == 1 && kept[0].enclosures.count == 1,
+                        "the item with build \(build) does not have exactly one enclosure in both feeds")
+            let before = item.enclosures[0]
+            let after = kept[0].enclosures[0]
+            try require(before.attribute(forName: "url")?.stringValue == after.attribute(forName: "url")?.stringValue,
+                        "the enclosure URL of build \(build) differs from the previous feed")
+            try require(before.attribute(forName: "length")?.stringValue == after.attribute(forName: "length")?.stringValue,
+                        "the enclosure length of build \(build) differs from the previous feed")
+            try require(sparkleAttribute("edSignature", of: before) == sparkleAttribute("edSignature", of: after),
+                        "the sparkle:edSignature of build \(build) differs from the previous feed")
         }
     }
 }

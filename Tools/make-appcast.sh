@@ -4,27 +4,31 @@
 # Reads the app inside the DMG, gets the previous feed, runs Sparkle's generate_appcast on a folder holding only the
 # DMG, the notes and that feed, checks the result with Tools/verify-appcast.swift and only then writes it. The check is
 # needed because generate_appcast exits 0 with an unsigned item (wrong key) and when it overwrites the previous item
-# (build number not increased). Never publishes anything.
+# (build number not increased). Refuses an app whose signing key differs from the earlier release's unless
+# --rotate-key is given. Removes a feed left at the output path by an earlier run. Never publishes anything.
 set -euo pipefail
 
 usage() {
     cat <<'USAGE'
 Usage: Tools/make-appcast.sh <dmg> --notes <file> (--previous <appcast.xml> | --fetch-previous | --first)
                              [--account mac-app-duplicator] [--ed-key-file <file>] [--output dist/appcast.xml]
-                             [--dry-run]
+                             [--rotate-key] [--dry-run]
 
 Makes the signed Sparkle feed for <dmg> and writes it only after it passes Tools/verify-appcast.swift.
 
 Previous feed (exactly one is required):
   --previous FILE   add the new item to this feed
   --fetch-previous  add it to the published feed (the app's SUFeedURL); a failed download is an error
-  --first           start an empty feed; refused unless the published feed address answers 404
+  --first           start an empty feed; refused unless the published feed address answers 404 and no published
+                    release has an appcast.xml (needs gh)
 
 Options:
   --notes FILE      release notes (Markdown), embedded in the feed; required and not empty
   --account NAME    keychain account of the update key (default: mac-app-duplicator)
   --ed-key-file F   sign with the key in this file instead of the keychain (tests, throwaway keys)
-  --output PATH     where to write the feed (default: dist/appcast.xml)
+  --output PATH     where to write the feed (default: dist/appcast.xml); a file already there is removed at the start
+                    of a real run, unless it is the --previous file
+  --rotate-key      accept an app whose SUPublicEDKey differs from App/project.yml at the earlier release's tag
   --dry-run         print what would run; no network, keychain or disk image
   --help            show this help
 
@@ -47,6 +51,8 @@ need_value() {
 
 REPO="$(cd "$(dirname "$0")/.." >/dev/null && pwd)"
 CALLER_PWD="$PWD"
+# shellcheck source=update-checks.sh
+. "$REPO/Tools/update-checks.sh"
 
 # abspath <path>: an absolute path for <path>, read relative to the directory the script was started from.
 abspath() {
@@ -164,6 +170,7 @@ get_previous() {
             [ -s "$WORK/previous.xml" ] || refuse "the published feed at $FEED_URL is empty"
             ;;
         first)
+            local released
             # Only a 404 shows that no feed is published: any other answer could hide one whose history would be lost.
             code="$("${CURL_HTTPS[@]}" -o /dev/null -w '%{http_code}' "$FEED_URL")" \
                 || refuse "cannot tell whether a feed is already published (the request to $FEED_URL failed)"
@@ -172,6 +179,11 @@ get_previous() {
                 200) refuse "--first, but a feed is already published at $FEED_URL; use --fetch-previous" ;;
                 *) refuse "cannot tell whether a feed is already published ($FEED_URL answered $code)" ;;
             esac
+            # A release that is no longer the latest keeps its feed: that history must not be started over.
+            released="$(releases_with_feed)" \
+                || refuse "cannot tell whether a release already has a feed (gh api failed)"
+            [ -z "$released" ] \
+                || refuse "--first, but release ${released%%$'\n'*} already has an appcast.xml; download it (gh release download ${released%%$'\n'*} -p appcast.xml) and pass it with --previous"
             ;;
     esac
 }
@@ -184,6 +196,7 @@ ACCOUNT="mac-app-duplicator"
 KEY_FILE=""
 OUTPUT=""
 DRY_RUN=0
+ROTATE_KEY=0
 
 # set_source <previous|fetch|first>: exactly one of the three options may say where the previous feed comes from.
 set_source() {
@@ -231,6 +244,10 @@ while [ $# -gt 0 ]; do
             OUTPUT="$(abspath "$2")"
             shift 2
             ;;
+        --rotate-key)
+            ROTATE_KEY=1
+            shift
+            ;;
         --dry-run)
             DRY_RUN=1
             shift
@@ -264,6 +281,17 @@ esac
 [ -z "$KEY_FILE" ] || [ -f "$KEY_FILE" ] || usage_error "no such key file: $KEY_FILE"
 [ -n "$OUTPUT" ] || OUTPUT="$REPO/dist/appcast.xml"
 [ ! -d "$OUTPUT" ] || usage_error "--output must be a file, not a folder: $OUTPUT"
+for input in "$DMG" "$NOTES" "$KEY_FILE"; do
+    if [ -n "$input" ] && [ "$OUTPUT" -ef "$input" ]; then
+        usage_error "--output is one of the input files: $OUTPUT"
+    fi
+done
+# A feed left by an earlier run must not stand in for this one if this run fails. The --previous file is an input.
+if [ "$DRY_RUN" = "0" ] && { [ -e "$OUTPUT" ] || [ -L "$OUTPUT" ]; }; then
+    if [ "$SOURCE" != "previous" ] || ! [ "$OUTPUT" -ef "$PREVIOUS" ]; then
+        rm -f "$OUTPUT" || refuse "could not remove the old $OUTPUT"
+    fi
+fi
 grep -q '[^[:space:]]' "$NOTES" || refuse "the release notes are empty: $NOTES"
 
 if [ -n "$KEY_FILE" ]; then
@@ -272,15 +300,19 @@ else
     KEY_ARGS=(--account "$ACCOUNT")
 fi
 
+# --maximum-versions 0 keeps every older release in the feed (generate_appcast keeps only 3 by default).
+GENERATE_OPTIONS=(--embed-release-notes --maximum-deltas 0 --maximum-versions 0)
+
 if [ "$DRY_RUN" = "1" ]; then
     show hdiutil attach -readonly -nobrowse -mountpoint "<mount folder>" "$DMG"
     echo "dry-run: read the app in the DMG: bundle identifier $BUNDLE_ID, version, build, SUFeedURL, SUPublicEDKey"
     case "$SOURCE" in
         previous) echo "dry-run: use the previous feed $PREVIOUS" ;;
         fetch) show "${CURL_HTTPS[@]}" --fail -o "<folder>/previous.xml" "$FEED_URL" ;;
-        first) echo "dry-run: check that $FEED_URL answers 404" ;;
+        first) echo "dry-run: check that $FEED_URL answers 404 and that no published release has an appcast.xml (gh api)" ;;
     esac
-    show "$GENERATE" "${KEY_ARGS[@]}" --embed-release-notes --maximum-deltas 0 \
+    echo "dry-run: compare SUPublicEDKey with App/project.yml at the earlier release's v* tag; a changed key is refused without --rotate-key"
+    show "$GENERATE" "${KEY_ARGS[@]}" "${GENERATE_OPTIONS[@]}" \
         --download-url-prefix "$DOWNLOADS/v<version>/" --link "$HOME_PAGE" "<folder>"
     VERIFY_PREVIOUS=()
     [ "$SOURCE" = "first" ] || VERIFY_PREVIOUS=(--previous "<folder>/previous.xml")
@@ -295,7 +327,9 @@ if [ ! -x "$GENERATE" ]; then
     echo "error: Sparkle's generate_appcast is not at $GENERATE; run Tools/build-app.sh first" >&2
     exit 69
 fi
-for tool in hdiutil plutil xcrun curl; do
+TOOLS="hdiutil plutil xcrun curl git"
+[ "$SOURCE" != "first" ] || TOOLS="$TOOLS gh"
+for tool in $TOOLS; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "error: $tool not found (install the Xcode command line tools)" >&2
         exit 69
@@ -306,6 +340,9 @@ TMP_BASE="${TMPDIR:-/tmp}"
 WORK="$(mktemp -d "${TMP_BASE%/}/mad-appcast.XXXXXX")"
 read_app
 get_previous
+PREVIOUS_FEED=""
+[ "$SOURCE" = "first" ] || PREVIOUS_FEED="$WORK/previous.xml"
+check_signing_key "$PUBLIC_KEY" "v$VERSION" "$PREVIOUS_FEED" "$ROTATE_KEY" 0
 
 # generate_appcast rewrites the link of every archive it finds, so the folder holds this DMG and nothing older.
 mkdir "$WORK/archives"
@@ -318,7 +355,7 @@ if [ "$SOURCE" != "first" ]; then
 fi
 
 echo "appcast: macOS App Duplicator $VERSION ($BUILD)"
-"$GENERATE" "${KEY_ARGS[@]}" --embed-release-notes --maximum-deltas 0 \
+"$GENERATE" "${KEY_ARGS[@]}" "${GENERATE_OPTIONS[@]}" \
     --download-url-prefix "$DOWNLOADS/v$VERSION/" --link "$HOME_PAGE" "$WORK/archives" </dev/null \
     || refuse "generate_appcast failed"
 [ -f "$WORK/archives/appcast.xml" ] || refuse "generate_appcast wrote no appcast.xml"
