@@ -33,6 +33,7 @@ nonisolated enum DataFolderRepairPolicy {
         case notAShortcutIdentifier(String)
         case usedInLibrary(identifier: String, name: String)
         case installed(identifier: String, path: String)
+        case mentioned(name: String)
         case changedSinceConfirmation
 
         var errorDescription: String? {
@@ -49,6 +50,7 @@ nonisolated enum DataFolderRepairPolicy {
             case .notAShortcutIdentifier(let found): "The folder is marked as belonging to “\(found)”, which is not an App Duplicator shortcut."
             case .usedInLibrary(let identifier, let name): "The folder is marked as belonging to \(identifier), and the shortcut “\(name)” has that identifier. It may still use this folder."
             case .installed(let identifier, let path): "The folder is marked as belonging to \(identifier), and the app at \(path) has that identifier. It may still use this folder."
+            case .mentioned(let name): "The arguments, environment variables or other settings of the shortcut “\(name)” name this folder, so it may use it."
             case .changedSinceConfirmation: "The data folder or its owner changed after you were asked. Try again."
             }
         }
@@ -112,6 +114,10 @@ nonisolated enum DataFolderRepairPolicy {
         switch guarded {
         case .success(let resolved): folder = resolved
         case .failure(let error): return .failure(.folderRefused(error.localizedDescription))
+        }
+        let mention = FolderMention(folder: folder, storedPath: dataPath, home: context.home)
+        if let other = scan.records.first(where: { $0.bundleURL != record.bundleURL && mention.isIn($0.config) }) {
+            return .failure(.mentioned(name: other.name))
         }
         do { try DataFolderOwnership.verifyUsable(folder) } catch { return .failure(.folderRefused(error.localizedDescription)) }
 

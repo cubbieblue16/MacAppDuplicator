@@ -425,6 +425,60 @@ final class DataFolderRepairTests: XCTestCase {
         try await assertRefused(record, .unidentifiedRunning(path: gone))
     }
 
+    // MARK: - Another shortcut names the folder in its settings
+
+    func testRefusesWhenAnotherShortcutsArgumentsOrVariablesNameTheFolder() async throws {
+        let record = try await createRenamed()
+        let folder = defaultFolder("claude-work").path
+        let link = dir.appending(path: "link").path
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: folder)
+        let relative = String(folder.dropFirst(home.path.count))
+        let mentions: [(inout ShortcutConfig) -> Void] = [
+            { $0.arguments = [folder] },
+            { $0.arguments = ["--verbose", "--user-data-dir=\(folder)"] },
+            { $0.arguments = ["--user-data-dir=\"\(folder.uppercased())/Profile 1\""] },
+            { $0.arguments = ["--user-data-dir=\(link)"] },
+            { $0.arguments = [URL(fileURLWithPath: folder).absoluteString] },
+            { $0.environment = ["DATA_DIR": folder + "/"] },
+            { $0.environment = ["DATA_DIR": "~" + relative] },
+            { $0.environment = ["SEARCH": "/usr/bin:$HOME\(relative):/bin"] },
+            { $0.newWindowCommand = "open --dir \(folder.replacingOccurrences(of: " ", with: "\\ ")) && true" },
+        ]
+        for (index, mention) in mentions.enumerated() {
+            var config = config(name: "Other", dataFolder: defaultFolder("other"))
+            mention(&config)
+            let url = try writeShortcutBundle(named: "Other", in: out, config: config)
+            let repair = await state.dataFolderRepair(for: record)
+            XCTAssertNil(repair, "mention \(index)")
+            try await assertRefused(record, .mentioned(name: "Other"))
+            try FileManager.default.removeItem(at: url)
+        }
+
+        var file = makeConfig(name: "Other", targetPath: target.path)
+        file.kind = .folder
+        file.file = FileConfig(path: folder + "/Exports")
+        let fileURL = try writeShortcutBundle(named: "Other", in: out, config: file)
+        try await assertRefused(record, .mentioned(name: "Other"))
+        try FileManager.default.removeItem(at: fileURL)
+
+        var command = makeConfig(name: "Other", targetPath: target.path)
+        command.kind = .cli
+        command.cli = CLIConfig(executablePath: "/bin/ls", workingDirectory: "~" + relative)
+        try writeShortcutBundle(named: "Other", in: out, config: command)
+        try await assertRefused(record, .mentioned(name: "Other"))
+    }
+
+    func testSettingsThatNameAnotherFolderDoNotPreventARepair() async throws {
+        let record = try await createRenamed()
+        let folder = defaultFolder("claude-work").path
+        var config = config(name: "Other", dataFolder: defaultFolder("other"))
+        config.arguments = ["--user-data-dir=\(folder)-2", "--home=\(home.path)", "/", "--flag"]
+        config.environment = ["DIR": home.path, "NOTE": "claude-work"]
+        try writeShortcutBundle(named: "Other", in: out, config: config)
+        let repair = await state.dataFolderRepair(for: record)
+        XCTAssertNotNil(repair, state.pendingError?.message ?? "")
+    }
+
     // MARK: - The editor's button
 
     func testTheButtonAppearsBesideTheRefusalOnly() async throws {
