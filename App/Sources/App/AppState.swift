@@ -71,6 +71,8 @@ final class AppState {
     /// Removes a web app's WebKit store (Task 6). A property rather than an initializer argument so tests swap in a
     /// fake without a second initializer; the default deletes real files under `~/Library/WebKit`.
     @ObservationIgnored var webDataRemover: any WebDataRemoving = WebKitWebDataRemover()
+    /// The operations an update waits for before it quits the app (`UpdateGate`).
+    let work = WorkTracker()
 
     /// `webShellBinary` nil means "next to the launcher in Resources" (where the Embed Web Shell build phase puts it).
     init(settings: AppSettings, library: ShortcutLibrary, launcherBinary: URL, webShellBinary: URL? = nil, profiles: ProfilesModel? = nil, home: URL = FileManager.default.homeDirectoryForCurrentUser) {
@@ -205,32 +207,34 @@ final class AppState {
     /// reported there, never through `pendingError`. A shortcut this App Duplicator did not create (C3) is skipped and
     /// reported as `.skipped`: it is rewritten and re-signed only after its own review.
     func rebuildAll() async -> [RebuildResult] {
-        let records = library.recordsNeedingRebuild
-        let builder = self.builder
-        var results: [RebuildResult] = []
-        rebuildProgress = RebuildProgress(done: 0, total: records.count)
-        for record in records {
-            let outcome: RebuildResult.Outcome
-            if record.isLegacyCandidate {
-                outcome = .skipped(LegacyTrustReview.rebuildAllSkipReason)
-            } else if let reason = record.foreignReason {
-                outcome = .skipped(reason)
-            } else {
-                outcome = await Task.detached(priority: .userInitiated) { () -> RebuildResult.Outcome in
-                    do {
-                        _ = try builder.regenerate(record: record, config: record.config)
-                        return .rebuilt
-                    } catch {
-                        return .failed(error.localizedDescription)
-                    }
-                }.value
+        await work.run {
+            let records = library.recordsNeedingRebuild
+            let builder = self.builder
+            var results: [RebuildResult] = []
+            rebuildProgress = RebuildProgress(done: 0, total: records.count)
+            for record in records {
+                let outcome: RebuildResult.Outcome
+                if record.isLegacyCandidate {
+                    outcome = .skipped(LegacyTrustReview.rebuildAllSkipReason)
+                } else if let reason = record.foreignReason {
+                    outcome = .skipped(reason)
+                } else {
+                    outcome = await Task.detached(priority: .userInitiated) { () -> RebuildResult.Outcome in
+                        do {
+                            _ = try builder.regenerate(record: record, config: record.config)
+                            return .rebuilt
+                        } catch {
+                            return .failed(error.localizedDescription)
+                        }
+                    }.value
+                }
+                results.append(RebuildResult(id: record.bundleURL, name: record.name, outcome: outcome))
+                rebuildProgress = RebuildProgress(done: results.count, total: records.count)
             }
-            results.append(RebuildResult(id: record.bundleURL, name: record.name, outcome: outcome))
-            rebuildProgress = RebuildProgress(done: results.count, total: records.count)
+            await library.rescan()
+            rebuildProgress = nil
+            return results
         }
-        await library.rescan()
-        rebuildProgress = nil
-        return results
     }
 
     /// Offers the review of shortcuts built before install tokens existed (`library.legacyCandidates`) once per launch:
@@ -277,36 +281,38 @@ final class AppState {
     /// folder included, is reported as `.failed`. `rebuildProgress` counts finished shortcuts. Returns one result per
     /// approval, in review order; the library is rescanned at the end. Called only from the review sheet's button.
     func trustLegacyShortcuts(_ review: LegacyTrustReview) async -> [RebuildResult] {
-        let builder = self.builder
-        let trust = settings.scanTrust
-        let approvals = review.approvals
-        var results: [RebuildResult] = []
-        rebuildProgress = RebuildProgress(done: 0, total: approvals.count)
-        for approval in approvals {
-            let record = approval.record
-            let config = approval.config
-            let outcome = await Task.detached(priority: .userInitiated) { () -> RebuildResult.Outcome in
-                let current: ShortcutRecord
-                do {
-                    current = try LibraryScanner.record(forBundleAt: record.bundleURL, trust: trust)
-                } catch {
-                    return .failed("could not be read again: \(error.localizedDescription)")
-                }
-                // Skipped with the reason it reads as foreign now, as Rebuild All reports it.
-                guard current.isLegacyCandidate else { return .skipped(current.foreignReason ?? "trusted since the review") }
-                do {
-                    _ = try builder.regenerate(record: record, config: config)
-                    return .rebuilt
-                } catch {
-                    return .failed(error.localizedDescription)
-                }
-            }.value
-            results.append(RebuildResult(id: record.bundleURL, name: record.name, outcome: outcome))
-            rebuildProgress = RebuildProgress(done: results.count, total: approvals.count)
+        await work.run {
+            let builder = self.builder
+            let trust = settings.scanTrust
+            let approvals = review.approvals
+            var results: [RebuildResult] = []
+            rebuildProgress = RebuildProgress(done: 0, total: approvals.count)
+            for approval in approvals {
+                let record = approval.record
+                let config = approval.config
+                let outcome = await Task.detached(priority: .userInitiated) { () -> RebuildResult.Outcome in
+                    let current: ShortcutRecord
+                    do {
+                        current = try LibraryScanner.record(forBundleAt: record.bundleURL, trust: trust)
+                    } catch {
+                        return .failed("could not be read again: \(error.localizedDescription)")
+                    }
+                    // Skipped with the reason it reads as foreign now, as Rebuild All reports it.
+                    guard current.isLegacyCandidate else { return .skipped(current.foreignReason ?? "trusted since the review") }
+                    do {
+                        _ = try builder.regenerate(record: record, config: config)
+                        return .rebuilt
+                    } catch {
+                        return .failed(error.localizedDescription)
+                    }
+                }.value
+                results.append(RebuildResult(id: record.bundleURL, name: record.name, outcome: outcome))
+                rebuildProgress = RebuildProgress(done: results.count, total: approvals.count)
+            }
+            await library.rescan()
+            rebuildProgress = nil
+            return results
         }
-        await library.rescan()
-        rebuildProgress = nil
-        return results
     }
 
     func duplicate(_ record: ShortcutRecord, newName: String) async {
@@ -345,22 +351,24 @@ final class AppState {
     /// as the stored one; an item already at `destination` goes to the Trash and comes back if the export fails. The
     /// library is rescanned afterwards. Returns nil and sets `pendingError` on failure.
     func exportCopy(_ record: ShortcutRecord, to destination: URL) async -> ShortcutBuilder.ExportOutcome? {
-        if refuseForeignExport(record) { return nil }
-        // The copy can block on a folder-access prompt or a large bundle, so it runs off the main actor (like Rebuild All).
-        let builder = self.builder
-        let otherTargetPaths = library.records.map(\.config.targetPath)
-        do {
-            let outcome = try await Task.detached(priority: .userInitiated) {
-                try builder.exportCopy(
-                    record: record, to: destination, resolvedTargetPath: TargetResolver().resolvedPath(for: record.config),
-                    otherTargetPaths: otherTargetPaths
-                )
-            }.value
-            await library.rescan()
-            return outcome
-        } catch {
-            present(error, context: "Could not export shortcut")
-            return nil
+        await work.run {
+            if refuseForeignExport(record) { return nil }
+            // The copy can block on a folder-access prompt or a large bundle, so it runs off the main actor (like Rebuild All).
+            let builder = self.builder
+            let otherTargetPaths = library.records.map(\.config.targetPath)
+            do {
+                let outcome = try await Task.detached(priority: .userInitiated) {
+                    try builder.exportCopy(
+                        record: record, to: destination, resolvedTargetPath: TargetResolver().resolvedPath(for: record.config),
+                        otherTargetPaths: otherTargetPaths
+                    )
+                }.value
+                await library.rescan()
+                return outcome
+            } catch {
+                present(error, context: "Could not export shortcut")
+                return nil
+            }
         }
     }
 
@@ -383,41 +391,43 @@ final class AppState {
     /// Returns the Trash locations (empty on failure).
     @discardableResult
     func delete(_ record: ShortcutRecord, removeData: Bool, removeWebData removesWebData: Bool = false) async -> [URL] {
-        if removesWebData, !(await self.removeWebData(for: record)) { return [] }
-        let webDataRemoved = removesWebData && record.config.kind == .webApp && record.config.webApp != nil
-        let commandHome = record.config.kind == .cli && removeData ? dataFolderDeletionOption(for: record) : nil
-        do {
-            var trashed = try builder.delete(
-                record: record, removeData: removeData,
-                libraryFolders: settings.allLibraryFolders, otherRecordDataPaths: dataPathsInUse(excluding: record.bundleURL),
-                shortcutBundles: library.records.map(\.bundleURL)
-            )
-            if case .available(let folder, _) = commandHome {
-                // The shortcut is already in the Trash here, so a failure must not read as "could not delete shortcut".
-                do {
-                    var resulting: NSURL?
-                    try FileManager.default.trashItem(at: folder, resultingItemURL: &resulting)
-                    trashed.append((resulting as URL?) ?? folder)
-                } catch {
-                    pendingError = AppError(
-                        context: "Could not remove the command's HOME folder",
-                        message: "The shortcut was moved to the Trash, but its HOME folder at \(folder.path) could not be. \(error.localizedDescription)"
-                    )
-                }
-            }
-            selection = nil
-            await library.rescan()
-            return trashed
-        } catch {
-            if webDataRemoved {
-                pendingError = AppError(
-                    context: "Could not delete shortcut",
-                    message: "The web data was already removed, but the shortcut itself could not be moved to the Trash and is still in the library. \(error.localizedDescription)"
+        await work.run {
+            if removesWebData, !(await self.removeWebData(for: record)) { return [] }
+            let webDataRemoved = removesWebData && record.config.kind == .webApp && record.config.webApp != nil
+            let commandHome = record.config.kind == .cli && removeData ? dataFolderDeletionOption(for: record) : nil
+            do {
+                var trashed = try builder.delete(
+                    record: record, removeData: removeData,
+                    libraryFolders: settings.allLibraryFolders, otherRecordDataPaths: dataPathsInUse(excluding: record.bundleURL),
+                    shortcutBundles: library.records.map(\.bundleURL)
                 )
-            } else {
-                present(error, context: "Could not delete shortcut")
+                if case .available(let folder, _) = commandHome {
+                    // The shortcut is already in the Trash here, so a failure must not read as "could not delete shortcut".
+                    do {
+                        var resulting: NSURL?
+                        try FileManager.default.trashItem(at: folder, resultingItemURL: &resulting)
+                        trashed.append((resulting as URL?) ?? folder)
+                    } catch {
+                        pendingError = AppError(
+                            context: "Could not remove the command's HOME folder",
+                            message: "The shortcut was moved to the Trash, but its HOME folder at \(folder.path) could not be. \(error.localizedDescription)"
+                        )
+                    }
+                }
+                selection = nil
+                await library.rescan()
+                return trashed
+            } catch {
+                if webDataRemoved {
+                    pendingError = AppError(
+                        context: "Could not delete shortcut",
+                        message: "The web data was already removed, but the shortcut itself could not be moved to the Trash and is still in the library. \(error.localizedDescription)"
+                    )
+                } else {
+                    present(error, context: "Could not delete shortcut")
+                }
+                return []
             }
-            return []
         }
     }
 
@@ -427,19 +437,21 @@ final class AppState {
     /// for a web app whose configuration has no web section (nothing to remove).
     @discardableResult
     func removeWebData(for record: ShortcutRecord) async -> Bool {
-        guard record.config.kind == .webApp else { return false }
-        // A web app whose configuration lost its web section has no store to remove; Delete proceeds.
-        guard let web = record.config.webApp else { return true }
-        guard !library.isRunning(record) else {
-            present(WebDataRemovalError.shortcutRunning(record.name), context: "Could not remove web data")
-            return false
-        }
-        do {
-            try await webDataRemover.removeWebData(identifier: web.dataStoreID, bundleIdentifier: record.config.bundleIdentifier)
-            return true
-        } catch {
-            present(error, context: "Could not remove web data")
-            return false
+        await work.run {
+            guard record.config.kind == .webApp else { return false }
+            // A web app whose configuration lost its web section has no store to remove; Delete proceeds.
+            guard let web = record.config.webApp else { return true }
+            guard !library.isRunning(record) else {
+                present(WebDataRemovalError.shortcutRunning(record.name), context: "Could not remove web data")
+                return false
+            }
+            do {
+                try await webDataRemover.removeWebData(identifier: web.dataStoreID, bundleIdentifier: record.config.bundleIdentifier)
+                return true
+            } catch {
+                present(error, context: "Could not remove web data")
+                return false
+            }
         }
     }
 
