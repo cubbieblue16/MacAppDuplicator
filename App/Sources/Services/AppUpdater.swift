@@ -25,7 +25,7 @@ final class AppUpdater: NSObject {
         }
     }
 
-    /// An update is ready and waits for running work and open sheets (`UpdateGate`).
+    /// An update is ready and waits for running work, open sheets and modal panels (`UpdateGate`).
     var isWaitingToInstall: Bool { gate.isWaitingToInstall }
 
     /// Starts Sparkle. With automatic checking off this makes no request. Calling it again does nothing.
@@ -57,4 +57,8 @@ extension AppUpdater: SPUUpdaterDelegate {
 
     /// The quit that follows is the updater's, so `AppDelegate` may hold it while work runs.
     func updaterWillRelaunchApplication(_ updater: SPUUpdater) { gate.updaterWillRelaunch() }
+
+    /// Sparkle calls this when a check or an install ends on an error (also "no update found"). Whatever the gate held
+    /// or expected for it is gone.
+    func updater(_ updater: SPUUpdater, didAbortWithError error: any Error) { gate.updaterDidAbort() }
 }

@@ -18,7 +18,7 @@ App Duplicator does not look for updates in the background unless you turn that 
 
 **From 0.8.3 or earlier, update by hand once**: those versions cannot update themselves. Quit the app, open the new DMG, drag the app over your existing copy (onto the `Applications` shortcut if you installed it there) and choose Replace. The same steps work later if an update cannot install; Help → App Duplicator Releases opens the download page.
 
-An update quits and reopens the app, but not in the middle of work. While a rebuild, a trust and rebuild, an export, a deletion or a web-data removal is running, or a sheet or alert is open, the update waits, the sidebar says so, and it installs once the work is finished and the sheets are closed. **Changes in the shortcut editor that you have not saved are not protected**: save them before you install, or they are lost when the app relaunches, as they are when you quit.
+An update quits and reopens the app, but not in the middle of work. While a rebuild, a trust and rebuild, an export, a deletion or a web-data removal is running, or a sheet, an alert or a file panel is open, the update waits, the sidebar says so, and it installs once the work is finished and the sheets and panels are closed. Until then the update window stays open, and clicking its Install button again does nothing more. **Changes in the shortcut editor that you have not saved are not protected**: save them before you install, or they are lost when the app relaunches, as they are when you quit.
 
 The app has to be in a folder you can write to, such as Applications; it cannot update itself while running from the disk image. Updating keeps your shortcuts and settings. It does not rebuild your shortcuts.
 
@@ -38,6 +38,8 @@ MAD_INTEGRATION=1 swift test --filter IntegrationTests
 ```
 
 Opening the project in Xcode adds a Sparkle pin to `Package.resolved`. Do not commit it: run `git restore Package.resolved`.
+
+A Release build signed ad hoc must be made with `Tools/build-app.sh`, which turns the hardened runtime off for that case: a hardened, ad hoc signed app cannot load the Sparkle framework. This also rules out Xcode's Profile action and a plain `xcodebuild -configuration Release` without a signing identity.
 
 ### madctl usage
 

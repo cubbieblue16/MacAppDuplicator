@@ -8,6 +8,8 @@ import XCTest
 final class UpdateGateTests: XCTestCase {
     private var busy = false
     private var sheet = false
+    private var modal = false
+    private var modalChecks = 0
     private var installs = 0
     private var terminations = 0
     private var gate: UpdateGate!
@@ -15,11 +17,17 @@ final class UpdateGateTests: XCTestCase {
     override func setUp() async throws {
         busy = false
         sheet = false
+        modal = false
+        modalChecks = 0
         installs = 0
         terminations = 0
         gate = UpdateGate(
             hasActiveWork: { [unowned self] in busy },
             hasOpenSheet: { [unowned self] in sheet },
+            hasModalWindow: { [unowned self] in
+                modalChecks += 1
+                return modal
+            },
             terminate: { [unowned self] in terminations += 1 })
     }
 
@@ -160,6 +168,105 @@ final class UpdateGateTests: XCTestCase {
         XCTAssertEqual(terminations, 0, "the gate only repeats a quit the updater asked for")
     }
 
+    // MARK: - Modal panels (a file panel attaches no sheet, and no notification says it closed)
+
+    func testAModalWindowCountsAsBusy() {
+        modal = true
+        XCTAssertTrue(askToRelaunch())
+        gate.becameIdle()
+        XCTAssertEqual(installs, 0)
+        modal = false
+        gate.becameIdle()
+        XCTAssertEqual(installs, 1)
+    }
+
+    func testAModalWindowDelaysRepeatingTheUpdatersQuit() {
+        gate.updaterWillRelaunch()
+        modal = true
+        gate.becameIdle()
+        XCTAssertEqual(terminations, 0)
+        modal = false
+        gate.becameIdle()
+        XCTAssertEqual(terminations, 1)
+    }
+
+    func testAnInstallHeldForAPanelRunsOnceThePanelClosesWithNoEvent() async throws {
+        modal = true
+        XCTAssertTrue(askToRelaunch())
+        try await settle()
+        XCTAssertEqual(installs, 0, "the panel is still open")
+        modal = false
+        await waitUntil { self.installs == 1 }
+        XCTAssertEqual(installs, 1)
+    }
+
+    /// Work ends under an open panel: that is the last event there will be.
+    func testWorkEndingUnderAPanelInstallsOnceThePanelCloses() async throws {
+        busy = true
+        XCTAssertTrue(askToRelaunch())
+        busy = false
+        modal = true
+        gate.becameIdle()
+        try await settle()
+        XCTAssertEqual(installs, 0)
+        modal = false
+        await waitUntil { self.installs == 1 }
+        XCTAssertEqual(installs, 1)
+    }
+
+    /// AppKit drops the updater's quit while a panel is up, without asking the delegate and without replaying it.
+    func testTheUpdatersQuitDroppedByAPanelIsRepeatedOnceThePanelCloses() async throws {
+        modal = true
+        gate.updaterWillRelaunch()
+        try await settle()
+        XCTAssertEqual(terminations, 0)
+        modal = false
+        await waitUntil { self.terminations == 1 }
+        XCTAssertEqual(terminations, 1)
+    }
+
+    func testNothingIsReCheckedWhenNothingIsPending() async throws {
+        modal = true
+        gate.becameIdle()
+        let checks = modalChecks
+        try await settle()
+        XCTAssertEqual(modalChecks, checks)
+    }
+
+    func testTheReChecksStopOnceTheInstallHasRun() async throws {
+        modal = true
+        XCTAssertTrue(askToRelaunch())
+        modal = false
+        await waitUntil { self.installs == 1 }
+        modal = true
+        let checks = modalChecks
+        try await settle()
+        XCTAssertEqual(modalChecks, checks)
+        XCTAssertEqual(installs, 1)
+    }
+
+    // MARK: - An update that ends in an error
+
+    func testAnAbortDropsTheHeldInstall() {
+        busy = true
+        XCTAssertTrue(askToRelaunch())
+        gate.updaterDidAbort()
+        XCTAssertFalse(gate.isWaitingToInstall)
+        busy = false
+        gate.becameIdle()
+        XCTAssertEqual(installs, 0)
+    }
+
+    func testAnAbortClearsTheUpdatersQuitMark() {
+        gate.updaterWillRelaunch()
+        gate.updaterDidAbort()
+        busy = true
+        XCTAssertFalse(gate.shouldCancelTermination(), "the user's Quit goes through")
+        busy = false
+        gate.becameIdle()
+        XCTAssertEqual(terminations, 0)
+    }
+
     // MARK: - Watching the app (`watch`)
 
     /// Longer than the pause the gate takes before it acts on an idle event.
@@ -171,6 +278,7 @@ final class UpdateGateTests: XCTestCase {
         let watching = UpdateGate(
             hasActiveWork: { work.isBusy },
             hasOpenSheet: { [unowned self] in sheet },
+            hasModalWindow: { [unowned self] in modal },
             terminate: { [unowned self] in terminations += 1 })
         watching.watch(work, sheetsEndingIn: center)
         return watching

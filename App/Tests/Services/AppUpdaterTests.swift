@@ -10,7 +10,7 @@ final class AppUpdaterTests: XCTestCase {
     }
 
     private func idleGate() -> UpdateGate {
-        UpdateGate(hasActiveWork: { false }, hasOpenSheet: { false }, terminate: {})
+        UpdateGate(hasActiveWork: { false }, hasOpenSheet: { false }, hasModalWindow: { false }, terminate: {})
     }
 
     private func disabledUpdater() -> AppUpdater {
@@ -40,20 +40,33 @@ final class AppUpdaterTests: XCTestCase {
     }
 
     func testWaitingToInstallFollowsTheGate() {
-        let gate = UpdateGate(hasActiveWork: { true }, hasOpenSheet: { false }, terminate: {})
+        let gate = UpdateGate(hasActiveWork: { true }, hasOpenSheet: { false }, hasModalWindow: { false }, terminate: {})
         let updater = AppUpdater(isEnabled: false, gate: gate)
         XCTAssertFalse(updater.isWaitingToInstall)
         XCTAssertTrue(gate.shouldPostpone(resume: {}))
         XCTAssertTrue(updater.isWaitingToInstall)
     }
 
-    /// Both are optional protocol methods: with a signature that does not match, Sparkle would never call them and
+    /// All are optional protocol methods: with a signature that does not match, Sparkle would never call them and
     /// nothing else would fail.
-    func testImplementsTheTwoRelaunchMethodsSparkleCalls() {
+    func testImplementsTheDelegateMethodsSparkleCalls() {
         let updater = disabledUpdater()
-        for selector in ["updater:shouldPostponeRelaunchForUpdate:untilInvokingBlock:", "updaterWillRelaunchApplication:"] {
+        for selector in ["allowedSystemProfileKeysForUpdater:",
+                         "updater:shouldPostponeRelaunchForUpdate:untilInvokingBlock:",
+                         "updaterWillRelaunchApplication:", "updater:didAbortWithError:"] {
             XCTAssertTrue(updater.responds(to: NSSelectorFromString(selector)), selector)
         }
+    }
+
+    /// Called through the runtime, because an `SPUUpdater` cannot be made here; the method does not read it.
+    func testAnAbortReportedBySparkleReachesTheGate() {
+        let gate = UpdateGate(hasActiveWork: { true }, hasOpenSheet: { false }, hasModalWindow: { false }, terminate: {})
+        let updater = AppUpdater(isEnabled: false, gate: gate)
+        XCTAssertTrue(gate.shouldPostpone(resume: {}))
+        let abort = NSSelectorFromString("updater:didAbortWithError:")
+        guard updater.responds(to: abort) else { return XCTFail("not implemented") }
+        updater.perform(abort, with: NSObject(), with: NSError(domain: "SUSparkleErrorDomain", code: 4005))
+        XCTAssertFalse(updater.isWaitingToInstall)
     }
 
     func testWaitingBannerWording() {
