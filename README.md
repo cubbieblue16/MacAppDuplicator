@@ -128,7 +128,7 @@ Also listed in Help → Known Limitations:
 - `partial` profiles need manual review.
 - Check Profile Updates is manual and fetches only from `raw.githubusercontent.com`.
 - Sandboxed native apps cannot be separated (`Unknown`, or `Unsupported` when a profile says so).
-- Shortcuts whose names give the same slug get `-2`, `-3` and so on appended, so they never share a bundle identifier or default data folder.
+- Shortcuts whose names give the same slug get `-2`, `-3` and so on appended, so they never share a bundle identifier or default data folder. A slug whose default folder another shortcut uses counts as taken. Renaming a shortcut keeps its slug, bundle identifier and data folder.
 - Exporting over an existing bundle moves the old one to the Trash.
 
 Acceptance checklist: `docs/acceptance/phase3-profiles.md`. Promotion procedure: `docs/acceptance/profile-promotion.md`.

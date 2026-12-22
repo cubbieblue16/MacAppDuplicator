@@ -113,12 +113,17 @@ struct ShortcutBuilder: Sendable {
 
     /// A new shortcut with the same target and launch settings, its own slug, bundle id and default data folder.
     /// `takenSlugs` are the slugs the library already uses (`SlugAllocator.takenSlugs(in:)`); a name that folds onto
-    /// one of them, or onto the original's own slug, gets `-2`, `-3`, … (final review M6). The nil data path resolves
-    /// to the final slug's default folder at write time.
-    func duplicate(record: ShortcutRecord, newName: String, in directory: URL, takenSlugs: Set<String>) throws -> URL {
+    /// one of them, or onto the original's own slug, gets `-2`, `-3`, … (final review M6). So does a name whose default
+    /// data folder is one of `dataPathsInUse`, the library's data folders. The nil data path resolves to the final
+    /// slug's default folder at write time.
+    func duplicate(
+        record: ShortcutRecord, newName: String, in directory: URL, takenSlugs: Set<String>, dataPathsInUse: [String] = [],
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws -> URL {
         var config = record.config
         config.name = newName
-        config.slug = SlugAllocator.uniqueSlug(proposed: ShortcutConfig.slug(for: newName), taken: takenSlugs.union([record.config.slug]))
+        config.slug = SlugAllocator.uniqueSlug(
+            proposed: ShortcutConfig.slug(for: newName), taken: takenSlugs.union([record.config.slug]), dataPathsInUse: dataPathsInUse, home: home)
         config.bundleIdentifier = ShortcutConfig.bundleIdentifier(forSlug: config.slug)
         config.dataPath = nil
         // A duplicate web app is a separate logins container: same address and look, new website data store.

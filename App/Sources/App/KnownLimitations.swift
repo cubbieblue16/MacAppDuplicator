@@ -110,7 +110,7 @@ enum KnownLimitations {
         KnownLimitation(
             id: "slug-suffix",
             title: "Shortcuts whose names match get a numbered slug",
-            detail: "Each shortcut's bundle identifier and default data folder are built from a slug of its name. When another shortcut already uses that slug, App Duplicator appends -2, -3 and so on, so shortcuts whose names match never share a bundle identifier or a default data folder."
+            detail: "Each shortcut's bundle identifier and default data folder are built from a slug of the name it is created with, and a rename keeps them. When another shortcut already uses that slug or its data folder, App Duplicator appends -2, -3 and so on, so shortcuts whose names match never share a bundle identifier or a default data folder."
         ),
         KnownLimitation(
             id: "export-replaces",
