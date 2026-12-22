@@ -72,10 +72,13 @@ final class RenamedShortcutDataFolderTests: XCTestCase {
         return model
     }
 
-    /// Saves `record` under `name` the way the editor does.
+    /// Saves `record` under `name` the way the editor does. The draft carries the new name's slug and bundle
+    /// identifier, as a re-slugged draft would, so the rename holds only if saving keeps the saved ones.
     private func rename(_ record: ShortcutRecord, to name: String) async throws -> ShortcutRecord {
         var draft = record.config
         draft.name = name
+        draft.slug = ShortcutConfig.slug(for: name.trimmingCharacters(in: .whitespaces))
+        draft.bundleIdentifier = ShortcutConfig.bundleIdentifier(forSlug: draft.slug)
         let saved = await state.save(record: record, config: HelperEditorPolicy.saveConfig(draft: draft, saved: record.config))
         XCTAssertTrue(saved)
         return try XCTUnwrap(state.selectedRecord)

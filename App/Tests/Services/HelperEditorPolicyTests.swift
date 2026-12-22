@@ -196,6 +196,9 @@ final class HelperEditorPolicyTests: XCTestCase {
         saved.dataPath = "/Users/someone/data"
         var draft = saved
         draft.name = "  Another Name "
+        // A stale or re-slugged draft: saveConfig must not take either from it.
+        draft.slug = "another-name"
+        draft.bundleIdentifier = ShortcutConfig.bundleIdentifier(forSlug: draft.slug)
         let config = HelperEditorPolicy.saveConfig(draft: draft, saved: saved)
         XCTAssertEqual(config.name, "Another Name")
         XCTAssertEqual(config.slug, saved.slug)
