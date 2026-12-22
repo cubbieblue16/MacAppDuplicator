@@ -100,11 +100,17 @@ nonisolated enum HelperEditorPolicy {
         return languageValidation(draft.languageCode) ?? newWindowValidation(draft.newWindowCommand)
     }
 
-    /// The draft as saved: the language code and the New Window command trimmed (blank becomes nil), and Erase on quit
-    /// turned off while data separation is disabled, where it could never run. Other kinds are returned unchanged.
-    static func saveConfig(draft: ShortcutConfig) -> ShortcutConfig {
+    /// The draft as saved: the name, the language code and the New Window command trimmed (a blank code or command
+    /// becomes nil), and Erase on quit turned off while data separation is disabled, where it could never run. The slug
+    /// and bundle identifier always stay `saved`'s, like the other kinds': the data folder does not move on a rename, so
+    /// a freed slug would let a new shortcut take that folder, and its owner marker would name another shortcut.
+    /// Other kinds are returned unchanged.
+    static func saveConfig(draft: ShortcutConfig, saved: ShortcutConfig) -> ShortcutConfig {
         guard draft.kind == .app else { return draft }
         var config = draft
+        config.name = draft.name.trimmingCharacters(in: .whitespaces)
+        config.slug = saved.slug
+        config.bundleIdentifier = saved.bundleIdentifier
         config.languageCode = trimmedOrNil(draft.languageCode)
         config.newWindowCommand = trimmedOrNil(draft.newWindowCommand)
         if config.dataMode == .disabled {

@@ -325,8 +325,6 @@ final class AppStateTests: XCTestCase {
         let record = try XCTUnwrap(library.record(for: url))
         var updated = record.config
         updated.name = "Target Personal"
-        updated.slug = ShortcutConfig.slug(for: updated.name)
-        updated.bundleIdentifier = ShortcutConfig.bundleIdentifier(forSlug: updated.slug)
         let saved = await state.save(record: record, config: updated)
         XCTAssertTrue(saved)
         XCTAssertEqual(library.records.map(\.name), ["Target Personal"])
