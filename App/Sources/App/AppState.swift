@@ -86,7 +86,7 @@ final class AppState {
     var builder: ShortcutBuilder {
         ShortcutBuilder(
             launcherBinary: launcherBinary, webShellBinary: webShellBinary, signingIdentity: settings.signerIdentity,
-            installToken: settings.installToken
+            installToken: settings.installToken, home: home
         )
     }
 
