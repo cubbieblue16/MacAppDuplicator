@@ -11,7 +11,7 @@ usage() {
     cat <<'USAGE'
 Usage: Tools/release.sh --identity "Developer ID Application: <name> (<team>)" [--profile NAME] [--skip-notarize] [--allow-dirty] [--dry-run]
 
-Refuses a build number that is not above the newest v* tag's, builds the Release configuration
+Refuses a build number that is not above that of the newest v* tag not at HEAD, builds the Release configuration
 with the Developer ID identity, checks the app, its helpers and Sparkle's nested code for a secure
 timestamp, the hardened runtime, team 4NQ2UVJ4EZ and no get-task-allow entitlement, checks that
 Sparkle has no XPCServices and that the update feed address and public key are right, notarizes
@@ -165,7 +165,7 @@ if [ "$DRY_RUN" = "1" ]; then
     if [ "$SKIP_NOTARIZE" = "0" ]; then
         show xcrun notarytool history --keychain-profile "$PROFILE"
     fi
-    echo "dry-run: check CURRENT_PROJECT_VERSION ($BUILD) is greater than at the newest v* tag"
+    echo "dry-run: check CURRENT_PROJECT_VERSION ($BUILD) is greater than at the newest v* tag not at HEAD"
     show Tools/build-app.sh --identity "$IDENTITY" --configuration Release
     show codesign --verify --deep --strict --verbose=2 "$APP"
     echo "dry-run: check one Timestamp= line, the hardened runtime flag, TeamIdentifier=$TEAM_ID and no get-task-allow entitlement in: $APP, Contents/Resources/Launcher, Contents/Resources/WebShell, Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate, Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app, Contents/Frameworks/Sparkle.framework"
@@ -202,14 +202,24 @@ if [ "$SKIP_NOTARIZE" = "0" ]; then
     fi
 fi
 
-# Sparkle compares only CURRENT_PROJECT_VERSION, so it must be above the one the newest v* tag shipped.
-if ! TAGS="$(git tag --list 'v*' --sort=-v:refname)"; then
+# Sparkle compares only CURRENT_PROJECT_VERSION, so it must be above the one the newest v* tag shipped. A tag at
+# HEAD is the release being built, so it is not compared.
+if ! TAGS="$(git tag --list 'v*' --sort=-v:refname)" || ! AT_HEAD="$(git tag --points-at HEAD)"; then
     echo "error: git tag failed; the build number cannot be compared" >&2
     exit 1
 fi
-NEWEST_TAG="${TAGS%%$'\n'*}"
+NEWEST_TAG=""
+while IFS= read -r tag; do
+    case $'\n'"$AT_HEAD"$'\n' in
+        *$'\n'"$tag"$'\n'*) ;;
+        *)
+            NEWEST_TAG="$tag"
+            break
+            ;;
+    esac
+done <<< "$TAGS"
 if [ -z "$NEWEST_TAG" ]; then
-    echo "release: no v* tag yet; the build number is not compared"
+    echo "release: no v* tag yet apart from any at HEAD; the build number is not compared"
 else
     PREVIOUS="$(git show "$NEWEST_TAG:App/project.yml" | grep -E 'CURRENT_PROJECT_VERSION:' | head -1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
     case "$PREVIOUS" in
@@ -219,7 +229,7 @@ else
             ;;
     esac
     if [ "$BUILD" -le "$PREVIOUS" ]; then
-        echo "error: build number $BUILD is not greater than $PREVIOUS at $NEWEST_TAG; raise CURRENT_PROJECT_VERSION in App/project.yml" >&2
+        echo "error: build number $BUILD is not greater than $PREVIOUS at $NEWEST_TAG; raise CURRENT_PROJECT_VERSION in App/project.yml, or delete tag $NEWEST_TAG if it was never published" >&2
         exit 1
     fi
     echo "release: build number ok: $BUILD is greater than $PREVIOUS at $NEWEST_TAG"

@@ -1103,6 +1103,10 @@ tgit -C "$T/six" init -q
 six_commit 42
 expect_exit 0 "release.sh passes a correct build with no v* tag" six_release none none
 has out "release: no v* tag yet" "release.sh says there is no tag to compare with"
+tgit -C "$T/six" tag -a v1.0.0 -m v1.0.0
+expect_exit 0 "release.sh accepts a build whose only tag is at HEAD" six_release none none
+has out "no v* tag yet apart from any at HEAD" "release.sh does not compare a build with its own tag"
+tgit -C "$T/six" tag -d v1.0.0 >/dev/null
 for label in "macOS App Duplicator.app" "Contents/Resources/Launcher" "Contents/Resources/WebShell" \
     "Sparkle.framework/Autoupdate" "Sparkle.framework/Updater.app" "Sparkle.framework"; do
     has out "release: signature ok: $label" "release.sh checks the signature of $label"
@@ -1123,6 +1127,7 @@ expect_exit 0 "release.sh accepts a build number above the newest tag's" six_rel
 has out "release: build number ok: 42 is greater than 41 at v1.10.0" "release.sh compares with the newest tag by version"
 six_commit 41
 six_refuses "an equal build number" "build number 41 is not greater than 41 at v1.10.0" none none
+has err "or delete tag v1.10.0 if it was never published" "release.sh says an unpublished tag can be deleted"
 if [ -e "$T/six.log" ]; then fail "an equal build number is refused before building"; else ok "an equal build number is refused before building"; fi
 six_commit 35
 six_refuses "a lower build number" "build number 35 is not greater than 41 at v1.10.0" none none
@@ -1146,6 +1151,11 @@ has out "dry-run: check SUFeedURL is $SIX_FEED" "dry run prints the feed check"
 has out "dry-run: check SUPublicEDKey decodes to 32 bytes" "dry run prints the key check"
 
 six_commit 42
+tgit -C "$T/six" tag -a v2.0.0 -m v2.0.0
+tgit -C "$T/six" tag v2.0.1
+expect_exit 0 "release.sh skips the tags at HEAD" six_release none none
+has out "42 is greater than 41 at v1.10.0" "release.sh compares with the newest tag not at HEAD"
+tgit -C "$T/six" tag -d v2.0.0 v2.0.1 >/dev/null
 six_refuses "Sparkle's versioned XPCServices" "XPCServices" xpc-version none
 six_refuses "the XPCServices link" "XPCServices" xpc-link none
 six_refuses "a missing Autoupdate" "Sparkle.framework/Autoupdate is missing" no-autoupdate none
