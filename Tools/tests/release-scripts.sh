@@ -112,6 +112,44 @@ else
     fail "build-app.sh sets both overrides once, on the identity line only (found $TS_COUNT and $INJECT_COUNT)"
 fi
 
+# build-app.sh's two guards, run for real in a fixture folder with stand-ins: the tracked Package.resolved comes back
+# after every exit, and a Sparkle checkout at any commit but the reviewed one stops the build.
+BA="$T/build-app"
+mkdir -p "$BA/repo/Tools" "$BA/bin" "$BA/tmp"
+cp Tools/build-app.sh "$BA/repo/Tools/"
+SPARKLE_PIN="bef2743ccad93e1c04e70c44cd80252d90d2637f"
+printf '#!/bin/sh\nexit 0\n' > "$BA/bin/xcodegen"
+printf '#!/bin/sh\nexit 0\n' > "$BA/bin/swift"
+printf '#!/bin/sh\nprintf "%%s\\n" "$STANDIN_COMMIT"\n' > "$BA/bin/git"
+cat > "$BA/bin/xcodebuild" <<'SH'
+#!/bin/sh
+echo "app pin" >> Package.resolved
+mkdir -p ".build/DerivedData/Build/Products/Debug/macOS App Duplicator.app"
+exit "${STANDIN_XC:-0}"
+SH
+chmod 755 "$BA/bin/"*
+
+build_app() { # build_app <xcodebuild exit status> <Sparkle commit>
+    printf 'original pins\n' > "$BA/repo/Package.resolved"
+    STANDIN_XC="$1" STANDIN_COMMIT="$2" PATH="$BA/bin:$PATH" TMPDIR="$BA/tmp" "$BA/repo/Tools/build-app.sh"
+}
+
+restored() { # restored <label>: the root Package.resolved is as it was and the saved copy is gone
+    if [ "$(cat "$BA/repo/Package.resolved")" = "original pins" ] && [ -z "$(ls -A "$BA/tmp")" ]; then
+        ok "$1"
+    else
+        fail "$1"
+    fi
+}
+
+expect_exit 0 "build-app.sh builds with the reviewed Sparkle commit (stand-ins)" build_app 0 "$SPARKLE_PIN"
+restored "a finished build: Package.resolved is put back"
+expect_exit 65 "build-app.sh passes on an xcodebuild failure" build_app 65 "$SPARKLE_PIN"
+restored "a failed build: Package.resolved is put back"
+expect_exit 1 "build-app.sh refuses another Sparkle commit" build_app 0 "0000000000000000000000000000000000000000"
+has err "not the reviewed commit $SPARKLE_PIN" "another Sparkle commit: the refusal names the reviewed one"
+restored "another Sparkle commit: Package.resolved is put back"
+
 # --- Task 2: notarize.sh ---
 mkdir -p "$T/Fake.app/Contents/MacOS"
 cat > "$T/Fake.app/Contents/Info.plist" <<'PLIST'
