@@ -20,6 +20,9 @@ final class DataFolderRepairTests: XCTestCase {
     private var library: ShortcutLibrary!
     private var state: AppState!
     private let running = RunningPaths()
+    /// Bundle identifiers with a running application, and the executables of the running processes.
+    private var runningApplications: Set<String> = []
+    private let executables = RunningPaths()
 
     /// What the marker holds after an earlier version renamed `claude-work` to `claude-personal`.
     private let oldID = ShortcutConfig.bundleIdentifier(forSlug: "claude-work")
@@ -37,8 +40,11 @@ final class DataFolderRepairTests: XCTestCase {
         (defaults, suite) = makeTestDefaults()
         settings = AppSettings(defaults: defaults, defaultSigningIdentity: AppSettings.adHocIdentityName)
         settings.outputFolder = out
-        let running = running
-        library = ShortcutLibrary(settings: settings, monitor: RunningShortcutMonitor(probe: { running.paths }, identifierProbe: { [] }))
+        let (running, executables) = (running, executables)
+        library = ShortcutLibrary(settings: settings, monitor: RunningShortcutMonitor(
+            probe: { running.paths }, identifierProbe: { [] },
+            applicationProbe: { [weak self] in self?.runningApplications.contains($0) ?? false },
+            executableProbe: { Array(executables.paths) }))
         let launcher = dir.appending(path: "Launcher")
         try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/echo"), to: launcher)
         state = AppState(settings: settings, library: library, launcherBinary: launcher, home: home)
@@ -53,7 +59,7 @@ final class DataFolderRepairTests: XCTestCase {
 
     // MARK: - Fixtures
 
-    /// The stubbed probe's answer; it runs off the main actor.
+    /// A stubbed probe's answer; it runs off the main actor.
     private final class RunningPaths: Sendable {
         private let storage = Mutex<@Sendable () -> Set<String>>({ [] })
         var paths: Set<String> { storage.withLock { $0 }() }
@@ -352,6 +358,73 @@ final class DataFolderRepairTests: XCTestCase {
         XCTAssertEqual(try onDisk(record).config, record.config)
     }
 
+    /// The System Launch helper is the shortcut's own process: it has no `MAD_SHORTCUT_BUNDLE`, and Launch Services lists
+    /// it under the shortcut's identifier. Its erase path was fixed at launch, so a repair now would make it erase.
+    func testRefusesWhileTheSystemLaunchHelperRuns() async throws {
+        let record = try await createRenamed(eraseOnQuit: true)
+        let offered = await state.dataFolderRepair(for: record)
+        let repair = try XCTUnwrap(offered)
+        runningApplications = [record.config.bundleIdentifier]
+        try await assertRefused(record, .running, confirming: repair)
+    }
+
+    /// Renamed in Finder while its helper runs: the helper's environment has the old path, the kernel has the new one.
+    func testRefusesWhileAProcessRunsFromARenamedBundle() async throws {
+        let created = try await createRenamed(eraseOnQuit: true)
+        let renamed = out.appending(path: "Renamed.app", directoryHint: .isDirectory)
+        try FileManager.default.moveItem(at: created.bundleURL, to: renamed)
+        await library.rescan()
+        let record = try XCTUnwrap(library.record(for: renamed))
+        executables.set { [renamed.path + "/Contents/MacOS/Launcher"] }
+        try await assertRefused(record, .running)
+    }
+
+    func testRefusesWhenTheHelperStartsDuringTheSave() async throws {
+        let record = try await createRenamed(eraseOnQuit: true)
+        let offered = await state.dataFolderRepair(for: record)
+        let repair = try XCTUnwrap(offered)
+        let bundle = record.bundleURL
+        executables.set {
+            let isOn = (try? LibraryScanner.record(forBundleAt: bundle))?.config.eraseOnQuit ?? false
+            return isOn ? [] : [bundle.path + "/Contents/MacOS/Launcher"]
+        }
+
+        let repaired = await state.repairDataFolder(repair)
+
+        XCTAssertFalse(repaired)
+        XCTAssertEqual(state.pendingError?.message, Refusal.running.errorDescription)
+        XCTAssertEqual(try owner(record), oldID)
+        XCTAssertEqual(try onDisk(record).config, record.config)
+    }
+
+    /// A copy kept elsewhere has the same identifier, so its helper would accept the repaired marker too.
+    func testRefusesWhileACopyOutsideTheLibraryRuns() async throws {
+        let record = try await createRenamed()
+        let copy = dir.appending(path: "Copy.app", directoryHint: .isDirectory)
+        try FileManager.default.copyItem(at: record.bundleURL, to: copy)
+        running.set { [copy.path] }
+        try await assertRefused(record, .running)
+    }
+
+    func testAnotherShortcutThatRunsDoesNotPreventARepair() async throws {
+        let record = try await createRenamed()
+        let other = try await create(config(name: "Other", dataFolder: defaultFolder("other")))
+        let path = other.bundleURL.path
+        running.set { [path] }
+        executables.set { [path + "/Contents/MacOS/Launcher"] }
+        runningApplications = [other.config.bundleIdentifier]
+        let repair = await state.dataFolderRepair(for: record)
+        XCTAssertNotNil(repair, state.pendingError?.message ?? "")
+    }
+
+    /// Moved and then written again while its helper runs: nothing says which shortcut the helper belongs to.
+    func testRefusesWhileARunningShortcutCannotBeIdentified() async throws {
+        let record = try await createRenamed()
+        let gone = out.appending(path: "Gone.app").path
+        running.set { [gone] }
+        try await assertRefused(record, .unidentifiedRunning(path: gone))
+    }
+
     // MARK: - The editor's button
 
     func testTheButtonAppearsBesideTheRefusalOnly() async throws {
@@ -385,7 +458,7 @@ final class DataFolderRepairTests: XCTestCase {
         let offered = await state.dataFolderRepair(for: record)
         let repair = try XCTUnwrap(offered)
         let message = DataFolderRepairPolicy.confirmationMessage(for: repair)
-        for part in [repair.folder.path, oldID, "“Claude Personal”", "Erase on quit will be turned off"] {
+        for part in [repair.folder.path, oldID, "“Claude Personal”", "Erase on quit will be turned off", "Quit “Claude Personal” first", "subfolder"] {
             XCTAssertTrue(message.contains(part), part)
         }
     }

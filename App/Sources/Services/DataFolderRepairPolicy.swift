@@ -5,8 +5,10 @@ import Foundation
 /// user can say that the folder now belongs to this one. The marker decides whether everything in the folder may later
 /// be erased, so a repair is possible only when every check here passes, and nothing calls this without the user.
 ///
-/// What cannot be seen from here: a shortcut outside the library folders that Launch Services does not know, for
-/// example on a disk that is not connected. That is why the confirmation asks the user.
+/// What cannot be seen from here, and why the confirmation asks the user: a shortcut outside the library folders that
+/// Launch Services does not know, for example in a subfolder of one or on a disk that is not connected; and a helper
+/// that reads its settings at launch and whose bundle was moved and then replaced while it ran. Such a helper erases as
+/// soon as the marker names its shortcut, so the confirmation says to quit the shortcut first.
 nonisolated enum DataFolderRepairPolicy {
     /// A repair that passed every check, for the confirmation to name. `AppState.repairDataFolder(_:)` checks again.
     struct Repair: Equatable, Sendable {
@@ -24,6 +26,7 @@ nonisolated enum DataFolderRepairPolicy {
         case notFound
         case notCreatedHere
         case running
+        case unidentifiedRunning(path: String)
         case notNeeded
         case eraseRefused(String)
         case folderRefused(String)
@@ -39,6 +42,7 @@ nonisolated enum DataFolderRepairPolicy {
             case .notFound: "The shortcut is no longer in your library folders."
             case .notCreatedHere: "Only an app shortcut created by this App Duplicator can be repaired."
             case .running: "The shortcut is running. Quit it, then try again."
+            case .unidentifiedRunning(let path): "A shortcut that was started from \(path) is still running, and App Duplicator can no longer read it there, so it cannot tell whether it is this one. Quit that shortcut, then try again."
             case .notNeeded: "This shortcut's data folder does not need a repair."
             case .eraseRefused(let reason): "Erase on quit never empties this folder for a reason a repair cannot change: \(reason)."
             case .folderRefused(let reason): reason
@@ -55,8 +59,8 @@ nonisolated enum DataFolderRepairPolicy {
         let outputFolder: URL
         let libraryFolders: [URL]
         let home: URL
-        /// Whether the shortcut has a live process now.
-        let isRunning: (ShortcutRecord) -> Bool
+        /// Whether the shortcut has a live process now, its helper included.
+        let liveState: (ShortcutRecord) -> RunningShortcutMonitor.LiveState
         /// Where Launch Services finds an app with a bundle identifier, or nil.
         let installedApp: (String) -> URL?
     }
@@ -90,7 +94,7 @@ nonisolated enum DataFolderRepairPolicy {
         guard isEligible(record) else { return .failure(.notCreatedHere) }
         let config = record.config
         guard config.dataMode != .disabled, let dataPath = config.effectiveDataPath(home: context.home) else { return .failure(.notNeeded) }
-        guard !context.isRunning(record) else { return .failure(.running) }
+        if let refusal = refusal(for: context.liveState(record)) { return .failure(refusal) }
 
         // The mismatch is the last thing `EraseOnQuitPolicy` checks, so getting it means nothing else is wrong.
         switch EraseOnQuitPolicy.check(dataPath: dataPath, home: context.home, bundleIdentifier: config.bundleIdentifier) {
@@ -130,6 +134,15 @@ nonisolated enum DataFolderRepairPolicy {
             .compactMap { $0.config.effectiveDataPath(home: home) ?? LauncherEditorPolicy.commandHomePath(for: $0.config, home: home) }
     }
 
+    /// Why nothing may change while the shortcut is in this state, or nil when it is not running.
+    static func refusal(for state: RunningShortcutMonitor.LiveState) -> Refusal? {
+        switch state {
+        case .notRunning: nil
+        case .running: .running
+        case .unidentified(let path): .unidentifiedRunning(path: path)
+        }
+    }
+
     private static func isEligible(_ record: ShortcutRecord) -> Bool {
         record.config.kind == .app && !record.isForeign && !record.isLegacyCandidate
     }
@@ -150,6 +163,6 @@ nonisolated enum DataFolderRepairPolicy {
 
     static func confirmationMessage(for repair: Repair) -> String {
         let name = repair.record.name
-        return "\(repair.folder.path) is marked as belonging to \(repair.oldIdentifier). Continue only if no other shortcut uses this folder, including one kept outside your library folders or on a disk that is not connected.\n\nThe folder will be marked as belonging to “\(name)”, and Erase on quit will be turned off. Nothing is deleted now. If you turn Erase on quit on later, everything in this folder is deleted each time “\(name)” quits."
+        return "\(repair.folder.path) is marked as belonging to \(repair.oldIdentifier). Continue only if no other shortcut uses this folder, including one kept outside your library folders, in a subfolder of one, or on a disk that is not connected.\n\nQuit “\(name)” first, including any copy of it. One that is still running could delete everything in this folder when it quits.\n\nThe folder will be marked as belonging to “\(name)”, and Erase on quit will be turned off. The repair itself deletes nothing. If you turn Erase on quit on later, everything in this folder is deleted each time “\(name)” quits."
     }
 }

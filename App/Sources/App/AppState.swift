@@ -239,7 +239,7 @@ final class AppState {
             do {
                 shown = try builder.regenerate(record: record, config: config)
                 // A launch during the save may have read the settings with Erase on quit still on.
-                if library.isRunningNow(record) { throw DataFolderRepairPolicy.Refusal.running }
+                if let refusal = DataFolderRepairPolicy.refusal(for: library.liveState(of: record)) { throw refusal }
                 try marker.commit()
             } catch {
                 do {
@@ -265,7 +265,7 @@ final class AppState {
         let scan = await library.freshScan()
         return DataFolderRepairPolicy.check(bundleURL: bundleURL, scan: scan, context: DataFolderRepairPolicy.Context(
             outputFolder: settings.outputFolder, libraryFolders: settings.allLibraryFolders, home: home,
-            isRunning: { [library] in library.isRunningNow($0) }, installedApp: installedApp))
+            liveState: { [library] in library.liveState(of: $0) }, installedApp: installedApp))
     }
 
     func launch(_ record: ShortcutRecord) async {

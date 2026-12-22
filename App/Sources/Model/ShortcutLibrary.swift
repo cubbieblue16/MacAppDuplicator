@@ -90,9 +90,10 @@ final class ShortcutLibrary {
         return await Task.detached(priority: .userInitiated) { scanner.scan(folders: folders, trust: trust) }.value
     }
 
-    /// `isRunning(_:)`, and also reads the processes now: the published paths lag a launch by a second or more.
-    func isRunningNow(_ record: ShortcutRecord) -> Bool {
-        isRunning(record) || monitor.probeIsRunning(bundleURL: record.bundleURL)
+    /// `isRunning(_:)`, and also reads the processes now: the published paths lag a launch by a second or more, and do
+    /// not include every helper.
+    func liveState(of record: ShortcutRecord) -> RunningShortcutMonitor.LiveState {
+        isRunning(record) ? .running : monitor.liveState(bundleURL: record.bundleURL, bundleIdentifier: record.config.bundleIdentifier)
     }
 
     func isRunning(_ record: ShortcutRecord) -> Bool {
