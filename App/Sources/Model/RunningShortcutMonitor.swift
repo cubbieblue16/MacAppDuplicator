@@ -60,6 +60,11 @@ final class RunningShortcutMonitor {
         runningBundleIdentifiers = identifierProbe?() ?? Self.liveRunningBundleIdentifiers()
     }
 
+    /// Reads the processes now, on the caller's thread, and publishes nothing.
+    func probeIsRunning(bundleURL: URL) -> Bool {
+        probe().contains(bundleURL.standardizedFileURL.path)
+    }
+
     /// Standardized paths from every process's `MAD_SHORTCUT_BUNDLE` entry (spec §7). Nonisolated because it runs
     /// detached; the body is the expression `refresh()` ran inline before the seam existed.
     nonisolated static func liveRunningBundlePaths() -> Set<String> {
