@@ -24,11 +24,27 @@ cleanup_test_defaults() {
   find "$HOME/Library/Preferences" -maxdepth 1 -type f -name 'com.mikekuta.MacAppDuplicatorTests.*.plist' -delete \
     || echo "warning: could not remove MacAppDuplicatorTests defaults residue from ~/Library/Preferences" >&2
 }
-trap cleanup_test_defaults EXIT
+# xcodebuild adds the app's Sparkle pin to the tracked root Package.resolved, which belongs to plain swift build. Put the
+# file back on every exit, then clean up as above; the script's exit status is kept.
+RESOLVED_COPY="$(mktemp "${TMPDIR:-/tmp}/mad-resolved.XXXXXX")"
+cp Package.resolved "$RESOLVED_COPY"
+restore_resolved() {
+  if cp "$RESOLVED_COPY" Package.resolved; then
+    rm -f "$RESOLVED_COPY"
+  else
+    echo "warning: could not restore Package.resolved; a copy is in $RESOLVED_COPY" >&2
+  fi
+}
+on_exit() {
+  restore_resolved
+  cleanup_test_defaults
+}
+trap on_exit EXIT
 xcodebuild \
   -project App/MacAppDuplicator.xcodeproj \
   -scheme MacAppDuplicator \
   -configuration Debug \
   -destination 'platform=macOS,arch=arm64' \
   -derivedDataPath .build/DerivedData \
+  -packageAuthorizationProvider netrc \
   test "$@" 2>&1 | { grep -E 'Test Suite|Test Case.*(passed|failed)|error:|\.swift:[0-9]+:[0-9]+: warning:|\*\* TEST' || true; }

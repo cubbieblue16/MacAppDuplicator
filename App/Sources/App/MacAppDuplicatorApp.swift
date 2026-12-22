@@ -3,7 +3,9 @@ import SwiftUI
 
 @main
 struct MacAppDuplicatorApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var appState: AppState
+    @State private var updater: AppUpdater
 
     init() {
         // As the unit-test host the app uses a throwaway defaults suite and never runs `security` (final review M15).
@@ -59,12 +61,19 @@ struct MacAppDuplicatorApp: App {
             break
         }
         _appState = State(initialValue: state)
+        // An update quits the app only between operations, with no sheet open and no window modal (`UpdateGate`).
+        let gate = UpdateGate.forApp(watching: state.work)
+        // Disabled under the test host: an enabled updater writes to the real standard defaults.
+        let updater = AppUpdater(isEnabled: !isTestHost, gate: gate)
+        _updater = State(initialValue: updater)
+        if !isTestHost { appDelegate.prepareUpdates(gate: gate) { updater.start() } }
     }
 
     var body: some Scene {
         WindowGroup("App Duplicator") {
             ContentView()
                 .environment(appState)
+                .environment(updater)
                 .frame(minWidth: 820, minHeight: 720)
                 .task {
                     // As the unit-test host the app must not scan or watch the real library folders.
@@ -77,6 +86,7 @@ struct MacAppDuplicatorApp: App {
         }
         .commands {
             CommandGroup(after: .appInfo) {
+                CheckForUpdatesMenuItem(updater: updater)
                 Button("Check Profile Updates") { Task { await appState.checkProfileUpdates() } }
                     .disabled(appState.profiles.isChecking)
             }
@@ -94,7 +104,8 @@ struct MacAppDuplicatorApp: App {
             }
             CommandGroup(after: .help) {
                 KnownLimitationsMenuItem()
-                Button("Check for Updates…") { NSWorkspace.shared.open(ReleaseLinks.latestRelease) }
+                // The manual route when an update cannot install.
+                Button("App Duplicator Releases") { NSWorkspace.shared.open(ReleaseLinks.latestRelease) }
             }
         }
         // Under the unit-test host no window may open or be restored: the main window's frame autosave wrote the
@@ -105,6 +116,7 @@ struct MacAppDuplicatorApp: App {
         Settings {
             SettingsView()
                 .environment(appState)
+                .environment(updater)
         }
 
         Window("Known Limitations", id: "known-limitations") {
@@ -118,6 +130,16 @@ struct MacAppDuplicatorApp: App {
     /// True for the process that hosts the test bundle (`LaunchEnvironment.isTestHost`).
     private static var isTestHost: Bool {
         LaunchEnvironment.isTestHost()
+    }
+}
+
+/// App menu item, greyed out while a check is in progress. A view of its own so that it follows `canCheckForUpdates`.
+private struct CheckForUpdatesMenuItem: View {
+    let updater: AppUpdater
+
+    var body: some View {
+        Button("Check for Updates…") { updater.checkForUpdates() }
+            .disabled(!updater.canCheckForUpdates)
     }
 }
 

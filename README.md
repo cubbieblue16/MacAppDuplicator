@@ -12,7 +12,15 @@ Releases from 0.8.3 on are signed with a Developer ID certificate and notarized 
 
 Requirements: Apple silicon and macOS 26 or later.
 
-App Duplicator does not update itself and never checks for updates in the background. Help → Check for Updates… opens the latest release page. To update, quit the app, open the new DMG and drag the app over your existing copy (onto the `Applications` shortcut if you installed it there), then choose Replace. Your shortcuts and settings are kept.
+### Updates
+
+App Duplicator does not look for updates in the background unless you turn that on. App Duplicator → Check for Updates… asks GitHub whether a newer version exists, shows you what changed, and installs it when you click Install. Settings → Updates has a switch, off by default, that makes the same check once a day while the app is open. A check sends no information about you, your Mac or your shortcuts; like any web request it shows GitHub your IP address and the app's name and version.
+
+**From 0.8.3 or earlier, update by hand once**: those versions cannot update themselves. Quit the app, open the new DMG, drag the app over your existing copy (onto the `Applications` shortcut if you installed it there) and choose Replace. The same steps work later if an update cannot install; Help → App Duplicator Releases opens the download page.
+
+An update quits and reopens the app, but not in the middle of work. While a rebuild, a trust and rebuild, an export, a deletion or a web-data removal is running, or a dialog or a file window (such as Open or Save) is open, the update waits, the sidebar says so, and it installs once the work is finished and the dialogs and file windows are closed. Until then the update window stays open, and clicking its Install button again does nothing more. **Changes in the shortcut editor that you have not saved are not protected**: save them before you install, or they are lost when the app relaunches, as they are when you quit.
+
+The app has to be in a folder you can write to, such as Applications; it cannot update itself while running from the disk image. Updating keeps your shortcuts and settings. It does not rebuild your shortcuts.
 
 Each release's notes end with the DMG's SHA-256. To check a download, compare it with the output of `shasum -a 256 ~/Downloads/macOS-App-Duplicator-<version>.dmg`.
 
@@ -28,6 +36,10 @@ swift test --filter DuplicatorCoreTests
 Tools/build-fixture.sh
 MAD_INTEGRATION=1 swift test --filter IntegrationTests
 ```
+
+Opening the project in Xcode adds a Sparkle pin to `Package.resolved`. Do not commit it: run `git restore Package.resolved`.
+
+A Release build signed ad hoc must be made with `Tools/build-app.sh`, which turns the hardened runtime off for that case: a hardened, ad hoc signed app cannot load the Sparkle framework. This also rules out Xcode's Profile action and a plain `xcodebuild -configuration Release` without a signing identity.
 
 ### madctl usage
 
@@ -93,7 +105,7 @@ The Xcode project under `App/` is generated from `App/project.yml` and git-ignor
 - Actions: Launch, Reveal in Finder, Regenerate, Duplicate, Export (the copy drops this install's token and is signed again; the recipient reviews it in their own App Duplicator with Trust and Rebuild instead of clearing its quarantine flag), Delete (Trash, optional data folder), Rebuild All.
 - Diagnostics sheet: resolved target path (plus the stored path when it differs), executable, launch mode, argv, masked environment, warnings and the last 200 log lines, copyable.
 - Settings: output and library folders (a change rescans the library), signing identity (Ad-hoc or any codesigning identity in the keychain; defaults to the first Developer ID Application identity), the HOME-override symlink list copied into new shortcuts, and Open Logs Folder.
-- Help → Known Limitations (37 entries since Phase 7; the six profile entries are listed under Phase 3 profiles, the four web entries under Phase 4 web apps, the five launcher entries under Phase 5 files, folders and commands, the seven helper entries under Phase 6 helper and the manual-updates entry under Install). Help → Check for Updates… opens the GitHub releases page.
+- Help → Known Limitations (37 entries since Phase 7; the six profile entries are listed under Phase 3 profiles, the four web entries under Phase 4 web apps, the five launcher entries under Phase 5 files, folders and commands, the seven helper entries under Phase 6 helper and the updates entry under Install). App Duplicator → Check for Updates… updates the app (see Updates above); Help → App Duplicator Releases opens the GitHub releases page.
 
 Acceptance checklist: `docs/acceptance/phase2-library-app.md`.
 
@@ -174,9 +186,9 @@ Acceptance checklist: `docs/acceptance/phase6-helper.md`.
 
 ## Releasing (maintainers)
 
-A release is a Developer ID signed, notarized and stapled app inside a signed, notarized DMG on GitHub Releases. It needs a `Developer ID Application` identity in the login keychain, Xcode 26 or later, `xcodegen`, and `gh` logged in (`gh auth login`). Everything the scripts produce goes to `dist/`, which is git-ignored.
+A release is a Developer ID signed, notarized and stapled app inside a signed, notarized DMG on GitHub Releases, plus the update feed `appcast.xml` that installed copies read. It needs a `Developer ID Application` identity and the update signing key in the login keychain, Xcode 26 or later, `xcodegen`, and `gh` logged in (`gh auth login`). Everything the scripts produce goes to `dist/`, which is git-ignored.
 
-One-time setup: store the notarization credentials as a keychain profile. The scripts refer to it only by name (`MAD-notary` unless you pass `--profile`) and never take an Apple ID or password.
+One-time setup, first part: store the notarization credentials as a keychain profile. The scripts refer to it only by name (`MAD-notary` unless you pass `--profile`) and never take an Apple ID or password.
 
 ```sh
 xcrun notarytool store-credentials MAD-notary --apple-id <your Apple ID> --team-id 4NQ2UVJ4EZ
@@ -185,27 +197,49 @@ xcrun notarytool history --keychain-profile MAD-notary   # exits 0 once the prof
 
 `store-credentials` prompts for an app-specific password; create one at appleid.apple.com (Sign-In and Security → App-Specific Passwords).
 
+One-time setup, second part (the owner only): the update signing key. Installed copies accept an update only if it is signed with this key. The private half stays in the login keychain and in one backup; only the public half is ever pasted anywhere, into `SUPublicEDKey` in `App/project.yml`. Run `Tools/build-app.sh` first, which fetches Sparkle's tools.
+
+```sh
+BIN=.build/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin
+$BIN/generate_keys --account mac-app-duplicator            # creates the key in the login keychain
+$BIN/generate_keys --account mac-app-duplicator -p         # prints the public key, for project.yml
+umask 077
+$BIN/generate_keys --account mac-app-duplicator -x "$HOME/mad-update-key-backup"
+```
+
+Attach that file to an entry in the password manager, save the entry's copy back to a second file, compare the two with `cmp`, then delete both. The backup must not go into the repository, a synced notes folder, iCloud Drive, Desktop or Documents if they sync, a chat or an agent's brief. To restore on another Mac: `generate_keys --account mac-app-duplicator -f <file>`.
+
 Each release:
 
-1. Set `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `App/project.yml`, run the tests, commit as `Release: <version> (<build>)` and push it with `git push origin main`.
-2. Build, notarize and package from the clean release commit:
+1. If the behaviour of `Launcher` or `WebShell` changed, increase `ShortcutConfig.currentEngineVersion` first. Updating the app does not rebuild shortcuts; the higher number is what marks existing ones `Needs rebuild`.
+2. Set `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `App/project.yml`; the build number must be higher than every published one. Write the release notes in Markdown under `dist/` (for example `dist/notes-<version>.md`; the publish script refuses a tree with untracked files). Run the tests, commit as `Release: <version> (<build>)` and push it with `git push origin main`.
+3. Build, notarize and package from the clean release commit:
 
    ```sh
    Tools/release.sh --identity "Developer ID Application: <name> (<team>)"
    ```
 
    It refuses a dirty tree, checks the keychain profile before building, builds the Release configuration, checks every signature for a secure timestamp and no `get-task-allow` entitlement, notarizes and staples the app, builds and signs `dist/macOS-App-Duplicator-<version>.dmg`, notarizes and staples the DMG, prints both Gatekeeper verdicts and writes `dist/SHA256SUMS`. `--profile NAME` uses another keychain profile, `--dry-run` prints the steps without running them, `--skip-notarize` builds an un-notarized DMG for testing (Gatekeeper rejects it) and `--allow-dirty` builds with uncommitted changes.
-3. Tag the release commit: `git tag -a v<version> -m "v<version>"`.
-4. Write the release notes in Markdown under `dist/` (for example `dist/notes-<version>.md`; the publish script refuses a tree with untracked files), check the run with `--dry-run`, then publish:
+4. Tag the release commit: `git tag -a v<version> -m "v<version>"`.
+5. Make the update feed, `dist/appcast.xml`, signed with the update key:
 
    ```sh
-   Tools/publish-release.sh v<version> dist/macOS-App-Duplicator-<version>.dmg --notes dist/notes-<version>.md --dry-run
-   Tools/publish-release.sh v<version> dist/macOS-App-Duplicator-<version>.dmg --notes dist/notes-<version>.md
+   Tools/make-appcast.sh dist/macOS-App-Duplicator-<version>.dmg --notes dist/notes-<version>.md --fetch-previous
    ```
 
-   It checks that `gh` is logged in, that the tag points at `HEAD` and that the tree is clean, writes `dist/release-notes-v<version>.md` (your notes plus a `SHA-256` section), pushes the tag and creates the release with the DMG attached. `--title` sets a title other than the tag; `--dry-run` writes the notes copy and prints the push and `gh` commands instead of running them.
+   `--fetch-previous` adds this release to the published feed. Use `--first` instead only for the first release that has a feed.
+6. Check the run with `--dry-run`, then publish:
 
-`Tools/notarize.sh <path>` and `Tools/make-dmg.sh <app>` also work on their own; each takes `--help`. `Tools/tests/release-scripts.sh` tests the four scripts without submitting anything to Apple or publishing anything to GitHub: stand-ins replace the build, signing, notary and `gh` tools, the only real `notarytool` calls name a keychain profile that does not exist, and the DMG checks build a real image from a fake app in a temporary folder.
+   ```sh
+   Tools/publish-release.sh v<version> dist/macOS-App-Duplicator-<version>.dmg --notes dist/notes-<version>.md --appcast dist/appcast.xml --dry-run
+   Tools/publish-release.sh v<version> dist/macOS-App-Duplicator-<version>.dmg --notes dist/notes-<version>.md --appcast dist/appcast.xml
+   ```
+
+   It checks that `gh` is logged in, that the tag points at `HEAD`, that the tree is clean, that the DMG is notarized and that the feed matches the DMG. It then writes `dist/release-notes-v<version>.md` (your notes plus a `SHA-256` section), pushes the tag and creates the release, marked latest, with the DMG and `appcast.xml` attached. `--title` sets a title other than the tag; `--dry-run` writes the notes copy and prints the push and `gh` commands instead of running them.
+
+**Every release marked latest must carry `appcast.xml`**, because installed copies read the feed from the latest release. A release made by hand on the GitHub website breaks updating. If a release turns out to be bad, mark it as a prerelease and publish a fix with a higher build number.
+
+`Tools/notarize.sh <path>` and `Tools/make-dmg.sh <app>` also work on their own; each takes `--help`. `Tools/make-appcast.sh` takes `--help` too. `Tools/tests/release-scripts.sh` tests the release scripts without submitting anything to Apple or publishing anything to GitHub: stand-ins replace the build, signing, notary and `gh` tools, the only real `notarytool` calls name a keychain profile that does not exist, and the DMG checks build a real image from a fake app in a temporary folder.
 
 Acceptance checklist: `docs/acceptance/phase7-release.md`.
 
@@ -228,3 +262,5 @@ Profiles feed `DataSeparationPlanner.plan` through the wizard prefill (`WizardMo
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+The app embeds [Sparkle](https://sparkle-project.org) to update itself. Sparkle's licence is in [App/Resources/Sparkle-LICENSE.txt](App/Resources/Sparkle-LICENSE.txt) and inside the app bundle.

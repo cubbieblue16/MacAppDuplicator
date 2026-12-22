@@ -19,7 +19,7 @@ Primary acceptance test: two shortcuts for Claude Desktop (`/Applications/Claude
 - Never copy, repackage, patch, inject into or re-sign the target app. A shortcut only reads the target bundle and launches its original executable. Target keeps its developer signature, entitlements, Keychain groups, sandbox and updater.
 - Shortcut bundles are self-describing. All configuration lives in the shortcut's own `Info.plist` under the `MADConfig` key. No database. Deleting a shortcut is deleting a folder.
 - Shortcut and data are separate. Deleting a shortcut never deletes its data folder unless the user explicitly asks.
-- Offline by default. The only network action is the user-triggered "Check Profile Updates" (and web-app shortcuts loading their own site).
+- Offline by default. The network actions are the user-triggered "Check Profile Updates", the update check (user-triggered, or once a day after the user turns it on; see `2026-12-22-self-update-design.md`) and web-app shortcuts loading their own site.
 - No daemons, no telemetry, no background agents installed by the main app.
 - Standard macOS launch mechanisms only: `execve`, `posix_spawn`, LaunchServices/`NSWorkspace`. No private APIs.
 - Secrets never logged: env values whose key matches `(?i)secret|token|key|password|passwd|credential` are masked in logs, diagnostics and previews.
@@ -241,7 +241,7 @@ SwiftUI, macOS 26, `NavigationSplitView`.
 - **Diagnostics** per shortcut: resolved target path, effective argv/env preview (masked), last 200 log lines.
 - **Compat badge**: Verified (profile tested) / Auto (family detected, untested) / HOME only / Unsupported (profile marks single-instance) / Unknown.
 - **Export**: copies the bundle to a chosen location and shows the receiver-side `xattr -dr com.apple.quarantine <path>` snippet (only needed after network transfer).
-- App bundle id `com.mikekuta.MacAppDuplicator`, display name "macOS App Duplicator". Sparkle deferred; releases via GitHub Releases + notarized DMG. Help → Check for Updates… opens the GitHub releases page.
+- App bundle id `com.mikekuta.MacAppDuplicator`, display name "macOS App Duplicator". Releases are a notarized DMG on GitHub Releases. The app updates itself with Sparkle from App Duplicator → Check for Updates… (design: `2026-12-22-self-update-design.md`); Help → App Duplicator Releases opens the releases page.
 
 ### 7.1 App icon
 
@@ -277,7 +277,7 @@ Concept "Replicator": macOS 26 squircle. Background: deep indigo to electric vio
 ## 9. Security and signing
 
 - Shortcuts are signed with the selected Developer ID Application identity (hardened runtime, timestamp) or ad-hoc. Locally created bundles carry no quarantine attribute, so Gatekeeper does not block them. Exported bundles sent over the network need the receiver-side quarantine removal shown in the Export sheet.
-- The main app is Developer ID signed, hardened runtime, notarized (`notarytool`), shipped as DMG. Keychain-stored notarization credentials are referenced by profile name only (`Tools/notarize.sh`, `Tools/make-dmg.sh`, `Tools/release.sh`, `Tools/publish-release.sh`; profile `MAD-notary` by default).
+- The main app is Developer ID signed, hardened runtime, notarized (`notarytool`), shipped as DMG. Keychain-stored notarization credentials are referenced by profile name only (`Tools/notarize.sh`, `Tools/make-dmg.sh`, `Tools/release.sh`, `Tools/publish-release.sh`; profile `MAD-notary` by default). Each release also carries a signed update feed made by `Tools/make-appcast.sh` (keys and feed: `2026-12-22-self-update-design.md`).
 - No shell string interpolation in the launcher; `execve`/`posix_spawn` take argv arrays.
 - Apple platform binaries cannot be exec'd from a foreign bundle (launch constraints); they launch through System Launch only (§4.1).
 - The launcher verifies the target is a directory ending in `.app` containing `Contents/Info.plist` and an executable at the declared path before exec.
@@ -304,6 +304,7 @@ Concept "Replicator": macOS 26 squircle. Background: deep indigo to electric vio
 - HOME override does not create a separate Keychain or macOS user.
 - Sandboxed native apps outside the supported families stay in their system container.
 - Web shell: no passkeys.
+- Updates are installed only when you ask, and unsaved shortcut editor changes are lost when an update relaunches the app (`2026-12-22-self-update-design.md`).
 
 ## 12. Phases
 
