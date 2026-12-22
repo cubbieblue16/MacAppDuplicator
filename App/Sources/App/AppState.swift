@@ -208,8 +208,8 @@ final class AppState {
 
     /// Repairs what the user confirmed: the folder's marker names the shortcut and Erase on quit is off, saved. Only the
     /// confirmation in the editor calls this. Every check runs again on a new scan. On a failure returns false, sets
-    /// `pendingError` and leaves the marker and the shortcut as they were; if the shortcut's settings cannot be put back,
-    /// Erase on quit stays off and the error says so.
+    /// `pendingError` and leaves the marker and the shortcut as they were; if the shortcut cannot be put back, the error
+    /// says what is on the disk now.
     ///
     /// Erase on quit goes off before the marker changes: in the other order an interruption would leave a shortcut that
     /// erases the folder at its next quit. There is no suspension point between the checks and the last write.
@@ -226,46 +226,39 @@ final class AppState {
             return false
         }
 
-        let written: URL
-        let failure: (any Error)?
+        let record = repair.record
+        var config = record.config
+        config.eraseOnQuit = false
+        var shown = record.bundleURL
+        var restoreProblem = ""
         do {
-            let marker = try DataFolderMarkerRewrite(folder: repair.folder, bundleIdentifier: repair.record.config.bundleIdentifier)
+            let marker = try DataFolderMarkerRewrite(folder: repair.folder, bundleIdentifier: config.bundleIdentifier)
             defer { marker.discard() }
-            var config = repair.record.config
-            config.eraseOnQuit = false
-            written = try builder.regenerate(record: repair.record, config: config)
+            let backup = try ShortcutBackup(of: record.bundleURL, writtenTo: ShortcutBuilder.regeneratedURL(record: record, config: config))
+            defer { backup.discard() }
             do {
+                shown = try builder.regenerate(record: record, config: config)
                 // A launch during the save may have read the settings with Erase on quit still on.
-                if library.isRunningNow(repair.record) { throw DataFolderRepairPolicy.Refusal.running }
+                if library.isRunningNow(record) { throw DataFolderRepairPolicy.Refusal.running }
                 try marker.commit()
-                failure = nil
             } catch {
-                failure = error
+                do {
+                    try backup.restore()
+                    shown = record.bundleURL
+                } catch let restoreError {
+                    restoreProblem = " The folder was not changed. \(backup.failedRestoreMessage(restoreError))"
+                }
+                throw error
             }
         } catch {
-            present(error, context: Self.repairErrorContext)
+            pendingError = AppError(context: Self.repairErrorContext, message: error.localizedDescription + restoreProblem)
+            await library.rescan()
+            select(shown)
             return false
         }
-        if let failure {
-            undoRepairSave(of: repair.record, at: written, after: failure)
-        }
         await library.rescan()
-        select(written)
-        return failure == nil
-    }
-
-    /// The marker could not be replaced after the save: puts the shortcut's settings back and reports both.
-    private func undoRepairSave(of record: ShortcutRecord, at written: URL, after failure: any Error) {
-        do {
-            var saved = record
-            saved.bundleURL = written
-            _ = try builder.regenerate(record: saved, config: record.config)
-            present(failure, context: Self.repairErrorContext)
-        } catch {
-            pendingError = AppError(
-                context: Self.repairErrorContext,
-                message: "\(failure.localizedDescription) The folder was not changed, but Erase on quit is now off for this shortcut, because its settings could not be put back: \(error.localizedDescription)")
-        }
+        select(shown)
+        return true
     }
 
     private func checkDataFolderRepair(bundleURL: URL) async -> Result<DataFolderRepairPolicy.Repair, DataFolderRepairPolicy.Refusal> {

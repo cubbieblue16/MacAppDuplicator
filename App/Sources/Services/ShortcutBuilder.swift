@@ -103,7 +103,7 @@ struct ShortcutBuilder: Sendable {
     /// The data folder of an erase-on-quit shortcut must pass `DataPathRules`, or the rewrite throws and the bundle stays as it was.
     func regenerate(record: ShortcutRecord, config: ShortcutConfig, webIconData: Data? = nil) throws -> URL {
         let directory = record.bundleURL.deletingLastPathComponent()
-        let newURL = directory.appending(path: "\(ShortcutConfig.fileSystemName(for: config.name)).app", directoryHint: .isDirectory)
+        let newURL = Self.regeneratedURL(record: record, config: config)
         if newURL.standardizedFileURL != record.bundleURL.standardizedFileURL, fileManager.fileExists(atPath: newURL.path) {
             throw BuilderError.alreadyExists(newURL)
         }
@@ -112,6 +112,12 @@ struct ShortcutBuilder: Sendable {
             try fileManager.removeItem(at: record.bundleURL)
         }
         return written
+    }
+
+    /// Where `regenerate` writes the bundle: beside the old one, named after the shortcut.
+    static func regeneratedURL(record: ShortcutRecord, config: ShortcutConfig) -> URL {
+        record.bundleURL.deletingLastPathComponent()
+            .appending(path: "\(ShortcutConfig.fileSystemName(for: config.name)).app", directoryHint: .isDirectory)
     }
 
     /// A new shortcut with the same target and launch settings, its own slug, bundle id and default data folder.

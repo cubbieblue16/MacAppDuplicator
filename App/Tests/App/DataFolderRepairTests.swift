@@ -498,6 +498,104 @@ final class DataFolderRepairTests: XCTestCase {
         XCTAssertEqual(Set(names), [DataFolderOwnership.markerFileName, "data.txt"])
     }
 
+    /// Cuts the launcher that goes into bundles short, which `codesign` refuses: the bundle is on disk again by then, with
+    /// Erase on quit off and no signature.
+    private func makeSigningFail() throws {
+        let echo = try Data(contentsOf: URL(fileURLWithPath: "/bin/echo"))
+        XCTAssertEqual(Array(echo.prefix(4)), [0xCA, 0xFE, 0xBA, 0xBE], "not a universal binary")
+        let slice = echo[16..<20].reduce(0) { $0 << 8 | Int($1) }
+        try echo[slice..<slice + 5000].write(to: dir.appending(path: "Launcher"))
+    }
+
+    func testASigningFailureAfterTheSavePutsTheShortcutBack() async throws {
+        let record = try await createRenamed(eraseOnQuit: true)
+        let info = try infoData(record)
+        let signature = CodeSignature.of(bundleAt: record.bundleURL)
+        let offered = await state.dataFolderRepair(for: record)
+        let repair = try XCTUnwrap(offered)
+        try makeSigningFail()
+
+        let repaired = await state.repairDataFolder(repair)
+
+        XCTAssertFalse(repaired)
+        XCTAssertNotNil(state.pendingError)
+        XCTAssertEqual(try owner(record), oldID)
+        XCTAssertEqual(try infoData(record), info)
+        XCTAssertEqual(CodeSignature.of(bundleAt: record.bundleURL), signature)
+        XCTAssertEqual(library.record(for: record.bundleURL)?.config, record.config)
+        XCTAssertEqual(state.selectedRecord?.config, record.config)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [record.bundleURL.lastPathComponent])
+    }
+
+    /// The save writes the bundle under the shortcut's name, so a bundle renamed in Finder would be there twice.
+    func testASigningFailureWithARenamedBundleLeavesNoSecondCopy() async throws {
+        let created = try await createRenamed(eraseOnQuit: true)
+        let renamed = out.appending(path: "Renamed.app", directoryHint: .isDirectory)
+        try FileManager.default.moveItem(at: created.bundleURL, to: renamed)
+        await library.rescan()
+        let record = try XCTUnwrap(library.record(for: renamed))
+        let offered = await state.dataFolderRepair(for: record)
+        let repair = try XCTUnwrap(offered)
+        try makeSigningFail()
+
+        let repaired = await state.repairDataFolder(repair)
+
+        XCTAssertFalse(repaired)
+        XCTAssertEqual(try owner(record), oldID)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), ["Renamed.app"])
+        XCTAssertEqual(try onDisk(record).config, record.config)
+        XCTAssertEqual(state.selectedRecord?.config, record.config)
+    }
+
+    /// Starts the shortcut after the save, which makes the repair stop, and locks the library folder so that the
+    /// shortcut cannot be put back. `change` edits the bundle first. Returns the message.
+    private func failedUndoMessage(change: @escaping @Sendable (URL) throws -> Void = { _ in }) async throws -> String {
+        let record = try await createRenamed(eraseOnQuit: true)
+        let offered = await state.dataFolderRepair(for: record)
+        let repair = try XCTUnwrap(offered)
+        let bundle = record.bundleURL
+        let folder = out!
+        running.set {
+            guard (try? LibraryScanner.record(forBundleAt: bundle))?.config.eraseOnQuit == false else { return [] }
+            try? change(bundle)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+            return [bundle.standardizedFileURL.path]
+        }
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+
+        let repaired = await state.repairDataFolder(repair)
+
+        XCTAssertFalse(repaired)
+        XCTAssertEqual(try owner(record), oldID)
+        let message = try XCTUnwrap(state.pendingError?.message)
+        XCTAssertTrue(message.hasPrefix(try XCTUnwrap(Refusal.running.errorDescription)), message)
+        return message
+    }
+
+    func testAFailedUndoSaysThatEraseOnQuitIsOffWhenItIs() async throws {
+        let message = try await failedUndoMessage()
+        XCTAssertTrue(message.contains("Erase on quit is now off"), message)
+    }
+
+    func testAFailedUndoSaysThatEraseOnQuitIsOnWhenItIs() async throws {
+        let message = try await failedUndoMessage { bundle in
+            let info = bundle.appending(path: "Contents/Info.plist")
+            let plist = try XCTUnwrap(NSMutableDictionary(contentsOf: info))
+            let config = try XCTUnwrap((plist[ShortcutConfig.infoPlistKey] as? NSDictionary)?.mutableCopy() as? NSMutableDictionary)
+            config["eraseOnQuit"] = true
+            plist[ShortcutConfig.infoPlistKey] = config
+            try plist.write(to: info)
+        }
+        XCTAssertTrue(message.contains("Erase on quit is still on"), message)
+        XCTAssertFalse(message.contains("now off"), message)
+    }
+
+    func testAFailedUndoSaysThatTheShortcutCannotBeReadWhenItCannot() async throws {
+        let message = try await failedUndoMessage { try Data("junk".utf8).write(to: $0.appending(path: "Contents/Info.plist")) }
+        XCTAssertTrue(message.contains("can no longer be read"), message)
+        XCTAssertFalse(message.contains("Erase on quit is"), message)
+    }
+
     // MARK: - Nothing repairs on its own
 
     func testSaveAndRegenerateNeverRepair() async throws {
