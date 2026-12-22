@@ -1,3 +1,4 @@
+import AppKit
 import Observation
 import XCTest
 @testable import MacAppDuplicator
@@ -157,5 +158,91 @@ final class UpdateGateTests: XCTestCase {
         sheet = false
         gate.becameIdle()
         XCTAssertEqual(terminations, 0, "the gate only repeats a quit the updater asked for")
+    }
+
+    // MARK: - Watching the app (`watch`)
+
+    /// Longer than the pause the gate takes before it acts on an idle event.
+    private func settle() async throws {
+        try await Task.sleep(for: .milliseconds(900))
+    }
+
+    private func watchingGate(_ work: WorkTracker, _ center: NotificationCenter) -> UpdateGate {
+        let watching = UpdateGate(
+            hasActiveWork: { work.isBusy },
+            hasOpenSheet: { [unowned self] in sheet },
+            terminate: { [unowned self] in terminations += 1 })
+        watching.watch(work, sheetsEndingIn: center)
+        return watching
+    }
+
+    func testWorkEndingInstallsAfterAPauseAndNotAtOnce() async {
+        let work = WorkTracker()
+        let watching = watchingGate(work, NotificationCenter())
+        await work.run {
+            XCTAssertTrue(watching.shouldPostpone(resume: { [unowned self] in installs += 1 }))
+        }
+        XCTAssertEqual(installs, 0, "the caller has not yet shown its result")
+        await waitUntil { self.installs == 1 }
+        XCTAssertEqual(installs, 1)
+    }
+
+    func testASheetOpenedByTheWorkThatEndedKeepsTheInstallWaitingUntilItCloses() async throws {
+        let work = WorkTracker()
+        let center = NotificationCenter()
+        let watching = watchingGate(work, center)
+        await work.run {
+            XCTAssertTrue(watching.shouldPostpone(resume: { [unowned self] in installs += 1 }))
+        }
+        sheet = true
+        try await settle()
+        XCTAssertEqual(installs, 0)
+
+        sheet = false
+        center.post(name: NSWindow.didEndSheetNotification, object: nil)
+        await waitUntil { self.installs == 1 }
+        XCTAssertEqual(installs, 1)
+    }
+
+    func testASheetThatOpensAsAnotherEndsKeepsTheInstallWaiting() async throws {
+        let work = WorkTracker()
+        let center = NotificationCenter()
+        let watching = watchingGate(work, center)
+        sheet = true
+        XCTAssertTrue(watching.shouldPostpone(resume: { [unowned self] in installs += 1 }))
+
+        sheet = false
+        center.post(name: NSWindow.didEndSheetNotification, object: nil)
+        XCTAssertEqual(installs, 0, "not on the notification itself")
+        sheet = true
+        try await settle()
+        XCTAssertEqual(installs, 0)
+    }
+
+    func testWatchingAgainDoesNotAddASecondObserver() async throws {
+        let work = WorkTracker()
+        let center = NotificationCenter()
+        let watching = watchingGate(work, center)
+        watching.watch(work, sheetsEndingIn: center)
+        watching.updaterWillRelaunch()
+        center.post(name: NSWindow.didEndSheetNotification, object: nil)
+        try await settle()
+        XCTAssertEqual(terminations, 1)
+    }
+
+    func testEachNewIdleEventRestartsThePause() async throws {
+        let center = NotificationCenter()
+        let watching = watchingGate(WorkTracker(), center)
+        sheet = true
+        XCTAssertTrue(watching.shouldPostpone(resume: { [unowned self] in installs += 1 }))
+        sheet = false
+        // Sheets that keep closing, each well inside the pause, for longer than the pause.
+        for _ in 0..<9 {
+            center.post(name: NSWindow.didEndSheetNotification, object: nil)
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(installs, 0)
+        }
+        await waitUntil { self.installs == 1 }
+        XCTAssertEqual(installs, 1)
     }
 }

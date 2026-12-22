@@ -8,10 +8,12 @@ import Sparkle
 final class AppUpdater: NSObject {
     /// False while a check is in progress, before `start()`, and always when disabled.
     private(set) var canCheckForUpdates = false
+    @ObservationIgnored private let gate: UpdateGate
     @ObservationIgnored private var controller: SPUStandardUpdaterController?
     @ObservationIgnored private var subscription: AnyCancellable?
 
-    init(isEnabled: Bool) {
+    init(isEnabled: Bool, gate: UpdateGate) {
+        self.gate = gate
         super.init()
         // The unit-test host must not create any Sparkle object: Sparkle writes to the real standard defaults.
         guard isEnabled else { return }
@@ -22,6 +24,9 @@ final class AppUpdater: NSObject {
             MainActor.assumeIsolated { self?.canCheckForUpdates = value }
         }
     }
+
+    /// An update is ready and waits for running work and open sheets (`UpdateGate`).
+    var isWaitingToInstall: Bool { gate.isWaitingToInstall }
 
     /// Starts Sparkle. With automatic checking off this makes no request. Calling it again does nothing.
     func start() { controller?.startUpdater() }
@@ -43,4 +48,13 @@ final class AppUpdater: NSObject {
 extension AppUpdater: SPUUpdaterDelegate {
     /// No system profile is sent with a check (design D2).
     func allowedSystemProfileKeys(for updater: SPUUpdater) -> [String]? { [] }
+
+    /// Sparkle asks this once per update, before it quits the app to install. True: it waits for `installHandler`.
+    func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
+                 untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
+        gate.shouldPostpone(resume: installHandler)
+    }
+
+    /// The quit that follows is the updater's, so `AppDelegate` may hold it while work runs.
+    func updaterWillRelaunchApplication(_ updater: SPUUpdater) { gate.updaterWillRelaunch() }
 }

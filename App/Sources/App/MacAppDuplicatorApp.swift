@@ -3,8 +3,10 @@ import SwiftUI
 
 @main
 struct MacAppDuplicatorApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var appState: AppState
     @State private var updater: AppUpdater
+    private let updateGate: UpdateGate
 
     init() {
         // As the unit-test host the app uses a throwaway defaults suite and never runs `security` (final review M15).
@@ -60,19 +62,28 @@ struct MacAppDuplicatorApp: App {
             break
         }
         _appState = State(initialValue: state)
+        // An update quits the app only between operations and with no sheet open (`UpdateGate`).
+        let gate = UpdateGate(
+            hasActiveWork: { [work = state.work] in work.isBusy },
+            hasOpenSheet: { NSApp.windows.contains { $0.attachedSheet != nil } },
+            terminate: { NSApp.terminate(nil) })
+        gate.watch(state.work, sheetsEndingIn: .default)
+        updateGate = gate
         // Disabled under the test host: an enabled updater writes to the real standard defaults.
-        _updater = State(initialValue: AppUpdater(isEnabled: !isTestHost))
+        _updater = State(initialValue: AppUpdater(isEnabled: !isTestHost, gate: gate))
     }
 
     var body: some Scene {
         WindowGroup("App Duplicator") {
             ContentView()
                 .environment(appState)
+                .environment(updater)
                 .frame(minWidth: 820, minHeight: 720)
                 .task {
                     // As the unit-test host the app must not scan or watch the real library folders.
                     if !Self.isTestHost {
                         appState.library.start()
+                        appDelegate.gate = updateGate  // before the updater can ask to quit
                         updater.start()
                     }
                 }

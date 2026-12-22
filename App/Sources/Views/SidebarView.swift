@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SidebarView: View {
     @Environment(AppState.self) private var appState
+    @Environment(AppUpdater.self) private var updater
     @Binding var selection: URL?
 
     var body: some View {
@@ -33,20 +34,41 @@ struct SidebarView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            // Shortcuts built before install tokens stay reviewable after Not now (`LegacyTrustReviewSheet`).
-            let count = appState.library.legacyCandidates.count
-            if count > 0 {
-                HStack(spacing: 8) {
-                    Label(Self.legacyBannerText(count: count), systemImage: "hand.raised")
-                        .font(.caption)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button("Review…") { Task { await appState.reviewLegacyShortcuts() } }
-                        .controlSize(.small)
-                }
-                .padding(8)
-                .background(.bar)
+            VStack(spacing: 0) {
+                if updater.isWaitingToInstall { updateWaitingBanner }
+                legacyBanner
             }
+        }
+    }
+
+    static let updateWaitingText = "Update ready. It installs when the current work is finished and open sheets are closed."
+
+    private var updateWaitingBanner: some View {
+        HStack(spacing: 8) {
+            Label(Self.updateWaitingText, systemImage: "arrow.down.circle")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(8)
+        .background(.bar)
+    }
+
+    /// Shortcuts built before install tokens stay reviewable after Not now (`LegacyTrustReviewSheet`).
+    @ViewBuilder
+    private var legacyBanner: some View {
+        let count = appState.library.legacyCandidates.count
+        if count > 0 {
+            HStack(spacing: 8) {
+                Label(Self.legacyBannerText(count: count), systemImage: "hand.raised")
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("Review…") { Task { await appState.reviewLegacyShortcuts() } }
+                    .controlSize(.small)
+            }
+            .padding(8)
+            .background(.bar)
         }
     }
 
