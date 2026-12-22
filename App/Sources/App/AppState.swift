@@ -74,6 +74,10 @@ final class AppState {
     /// The operations an update waits for before it quits the app (`UpdateGate`).
     let work = WorkTracker()
 
+    /// The installed app that has a bundle identifier, or nil (Launch Services). A property like `webDataRemover`, so
+    /// tests do not depend on what is installed on this Mac.
+    @ObservationIgnored var installedApp: (String) -> URL? = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+
     /// `webShellBinary` nil means "next to the launcher in Resources" (where the Embed Web Shell build phase puts it).
     init(settings: AppSettings, library: ShortcutLibrary, launcherBinary: URL, webShellBinary: URL? = nil, profiles: ProfilesModel? = nil, home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         self.home = home
@@ -88,7 +92,7 @@ final class AppState {
     var builder: ShortcutBuilder {
         ShortcutBuilder(
             launcherBinary: launcherBinary, webShellBinary: webShellBinary, signingIdentity: settings.signerIdentity,
-            installToken: settings.installToken
+            installToken: settings.installToken, home: home
         )
     }
 
@@ -187,6 +191,83 @@ final class AppState {
             present(error, context: "Could not save shortcut")
             return false
         }
+    }
+
+    // MARK: - Data folder repair
+
+    private static let repairErrorContext = "Could not repair data folder"
+
+    /// What Repair… would change for `record`, for the confirmation to name; changes nothing. Returns nil and sets
+    /// `pendingError` when the folder must stay as it is.
+    func dataFolderRepair(for record: ShortcutRecord) async -> DataFolderRepairPolicy.Repair? {
+        switch await checkDataFolderRepair(bundleURL: record.bundleURL) {
+        case .success(let repair): return repair
+        case .failure(let refusal):
+            present(refusal, context: Self.repairErrorContext)
+            return nil
+        }
+    }
+
+    /// Repairs what the user confirmed: the folder's marker names the shortcut and Erase on quit is off, saved. Only the
+    /// confirmation in the editor calls this. Every check runs again on a new scan. On a failure returns false, sets
+    /// `pendingError` and leaves the marker and the shortcut as they were; if the shortcut cannot be put back, the error
+    /// says what is on the disk now.
+    ///
+    /// Erase on quit goes off before the marker changes: in the other order an interruption would leave a shortcut that
+    /// erases the folder at its next quit. There is no suspension point between the checks and the last write.
+    func repairDataFolder(_ confirmed: DataFolderRepairPolicy.Repair) async -> Bool {
+        let repair: DataFolderRepairPolicy.Repair
+        switch await checkDataFolderRepair(bundleURL: confirmed.record.bundleURL) {
+        case .success(let current) where current.folder == confirmed.folder && current.oldIdentifier == confirmed.oldIdentifier:
+            repair = current
+        case .success:
+            present(DataFolderRepairPolicy.Refusal.changedSinceConfirmation, context: Self.repairErrorContext)
+            return false
+        case .failure(let refusal):
+            present(refusal, context: Self.repairErrorContext)
+            return false
+        }
+
+        let record = repair.record
+        var config = record.config
+        config.eraseOnQuit = false
+        var shown = record.bundleURL
+        var restoreProblem = ""
+        do {
+            let marker = try DataFolderMarkerRewrite(folder: repair.folder, bundleIdentifier: config.bundleIdentifier)
+            defer { marker.discard() }
+            let backup = try ShortcutBackup(of: record.bundleURL, writtenTo: ShortcutBuilder.regeneratedURL(record: record, config: config))
+            defer { backup.discard() }
+            do {
+                shown = try builder.regenerate(record: record, config: config)
+                // A launch during the save may have read the settings with Erase on quit still on.
+                if let refusal = DataFolderRepairPolicy.refusal(for: library.liveState(of: record)) { throw refusal }
+                try marker.commit()
+            } catch {
+                do {
+                    try backup.restore()
+                    shown = record.bundleURL
+                } catch let restoreError {
+                    restoreProblem = " The folder was not changed. \(backup.failedRestoreMessage(restoreError))"
+                }
+                throw error
+            }
+        } catch {
+            pendingError = AppError(context: Self.repairErrorContext, message: error.localizedDescription + restoreProblem)
+            await library.rescan()
+            select(shown)
+            return false
+        }
+        await library.rescan()
+        select(shown)
+        return true
+    }
+
+    private func checkDataFolderRepair(bundleURL: URL) async -> Result<DataFolderRepairPolicy.Repair, DataFolderRepairPolicy.Refusal> {
+        let scan = await library.freshScan()
+        return DataFolderRepairPolicy.check(bundleURL: bundleURL, scan: scan, context: DataFolderRepairPolicy.Context(
+            outputFolder: settings.outputFolder, libraryFolders: settings.allLibraryFolders, home: home,
+            liveState: { [library] in library.liveState(of: $0) }, installedApp: installedApp))
     }
 
     func launch(_ record: ShortcutRecord) async {
@@ -327,7 +408,7 @@ final class AppState {
         do {
             let url = try builder.duplicate(
                 record: record, newName: newName, in: record.bundleURL.deletingLastPathComponent(),
-                takenSlugs: SlugAllocator.takenSlugs(in: library.records))
+                takenSlugs: SlugAllocator.takenSlugs(in: library.records), dataPathsInUse: dataPathsInUse(), home: home)
             await library.rescan()
             select(url)
         } catch {
@@ -515,12 +596,9 @@ final class AppState {
         return .available(folder: folder, outsideDataRoot: !CanonicalPath(folder.path).isInside(dataRoot))
     }
 
-    /// The data folder of every scanned shortcut except `bundleURL`.
-    private func dataPathsInUse(excluding bundleURL: URL?) -> [String] {
-        let excluded = bundleURL?.standardizedFileURL.path
-        return library.records
-            .filter { $0.bundleURL.standardizedFileURL.path != excluded }
-            .compactMap { $0.config.effectiveDataPath(home: home) ?? LauncherEditorPolicy.commandHomePath(for: $0.config, home: home) }
+    /// The data folder of every scanned shortcut except `bundleURL` (nil leaves none out).
+    func dataPathsInUse(excluding bundleURL: URL? = nil) -> [String] {
+        DataFolderRepairPolicy.dataPaths(of: library.records, excluding: bundleURL, home: home)
     }
 
     /// Selects a bundle just written, using the scanned record's URL so the selection matches the sidebar row's tag

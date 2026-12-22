@@ -159,7 +159,7 @@ final class KnownLimitationsTests: XCTestCase {
             ("helper-running-until-exit", "A shortcut with a helper stays running until the helper exits",
              ["helper", "running indicator", "Erase on quit"]),
             ("erase-custom-folder-confirm", "Erase on quit asks before emptying a folder outside App Duplicator's data folder",
-             ["~/Library/Application Support/App Duplicator/", "confirm", "Trash", "always refused", "logout"]),
+             ["~/Library/Application Support/App Duplicator/", "confirm", "Trash", "always refused", "logout", "0.8.3 or earlier", "Repair…", "not connected"]),
             ("language-applelanguages", "The language setting works only in apps that honour AppleLanguages",
              ["-AppleLanguages", "-AppleLocale", "own language setting", "system language"]),
             ("helper-colour-icon", "The menu bar icon is the shortcut's icon in full colour",

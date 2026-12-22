@@ -75,7 +75,8 @@ struct DiagnosticsModel {
         }
         let profile = profileCatalog.profile(forBundleIdentifier: record.config.targetBundleIdentifier)
         let profileMatch = ProfileSummary.matchLine(bundleIdentifier: record.config.targetBundleIdentifier, catalog: profileCatalog)
-        var config = record.config.resolvingDefaultDataPath(home: FileManager.default.homeDirectoryForCurrentUser)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        var config = record.config.resolvingDefaultDataPath(home: home)
         let resolvedTarget: URL
         do {
             resolvedTarget = try TargetResolver().resolve(config: config)
@@ -102,7 +103,8 @@ struct DiagnosticsModel {
                 warnings: preview.warnings,
                 logLines: logLines,
                 planError: nil,
-                helperRows: HelperEditorPolicy.diagnosticsRows(for: config, home: FileManager.default.homeDirectoryForCurrentUser)
+                helperRows: HelperEditorPolicy.diagnosticsRows(
+                    for: config, home: home, canRepair: DataFolderRepairPolicy.isOffered(for: record, home: home))
             )
         } catch {
             return failed(record: record, resolvedTargetPath: resolvedTarget.path, logLines: logLines, profileMatch: profileMatch, profile: profile, error: error)
@@ -189,7 +191,7 @@ struct DiagnosticsModel {
             warnings: [],
             logLines: logLines,
             planError: error.localizedDescription,
-            helperRows: HelperEditorPolicy.diagnosticsRows(for: config, home: home)
+            helperRows: HelperEditorPolicy.diagnosticsRows(for: config, home: home, canRepair: DataFolderRepairPolicy.isOffered(for: record, home: home))
         )
     }
 

@@ -100,11 +100,17 @@ nonisolated enum HelperEditorPolicy {
         return languageValidation(draft.languageCode) ?? newWindowValidation(draft.newWindowCommand)
     }
 
-    /// The draft as saved: the language code and the New Window command trimmed (blank becomes nil), and Erase on quit
-    /// turned off while data separation is disabled, where it could never run. Other kinds are returned unchanged.
-    static func saveConfig(draft: ShortcutConfig) -> ShortcutConfig {
+    /// The draft as saved: the name, the language code and the New Window command trimmed (a blank code or command
+    /// becomes nil), and Erase on quit turned off while data separation is disabled, where it could never run. The slug
+    /// and bundle identifier always stay `saved`'s, like the other kinds': the data folder does not move on a rename, so
+    /// a freed slug would let a new shortcut take that folder, and its owner marker would name another shortcut.
+    /// Other kinds are returned unchanged.
+    static func saveConfig(draft: ShortcutConfig, saved: ShortcutConfig) -> ShortcutConfig {
         guard draft.kind == .app else { return draft }
         var config = draft
+        config.name = draft.name.trimmingCharacters(in: .whitespaces)
+        config.slug = saved.slug
+        config.bundleIdentifier = saved.bundleIdentifier
         config.languageCode = trimmedOrNil(draft.languageCode)
         config.newWindowCommand = trimmedOrNil(draft.newWindowCommand)
         if config.dataMode == .disabled {
@@ -161,13 +167,15 @@ nonisolated enum HelperEditorPolicy {
     }
 
     /// Diagnostics value of Erase on quit: off, on with its folder, or on but refused by the helper's guard.
-    static func eraseText(for config: ShortcutConfig, home: URL) -> String {
+    /// `canRepair` (`DataFolderRepairPolicy.isOffered`) adds where the refusal can be repaired.
+    static func eraseText(for config: ShortcutConfig, home: URL, canRepair: Bool = false) -> String {
         guard config.eraseOnQuit else { return "Off" }
         guard let dataPath = HelperPlan.eraseDataPath(for: config.resolvingDefaultDataPath(home: home)) else {
             return "Off (no data folder to erase)"
         }
         if let reason = eraseRefusalReason(dataPath: dataPath, home: home, bundleIdentifier: config.bundleIdentifier) {
-            return "On, but the folder is never erased: \(reason)"
+            let text = "On, but the folder is never erased: \(reason)"
+            return canRepair ? "\(text). To repair this, choose \(DataFolderRepairPolicy.buttonTitle) under Erase on quit in the editor." : text
         }
         return "On: \(dataPath)"
     }
@@ -180,11 +188,11 @@ nonisolated enum HelperEditorPolicy {
 
     /// Diagnostics rows of an application shortcut, in this order: Menu bar icon, Erase on quit, New Window command,
     /// Language. Empty for every other kind.
-    static func diagnosticsRows(for config: ShortcutConfig, home: URL) -> [ProfileSummary.Row] {
+    static func diagnosticsRows(for config: ShortcutConfig, home: URL, canRepair: Bool = false) -> [ProfileSummary.Row] {
         guard config.kind == .app else { return [] }
         return [
             ProfileSummary.Row(label: "Menu bar icon", value: config.menuBarIcon ? "On" : "Off"),
-            ProfileSummary.Row(label: "Erase on quit", value: eraseText(for: config, home: home)),
+            ProfileSummary.Row(label: "Erase on quit", value: eraseText(for: config, home: home, canRepair: canRepair)),
             ProfileSummary.Row(label: "New Window command", value: newWindowText(for: config, home: home)),
             ProfileSummary.Row(label: "Language", value: languageText(config.languageCode)),
         ]

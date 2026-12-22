@@ -110,7 +110,7 @@ enum KnownLimitations {
         KnownLimitation(
             id: "slug-suffix",
             title: "Shortcuts whose names match get a numbered slug",
-            detail: "Each shortcut's bundle identifier and default data folder are built from a slug of its name. When another shortcut already uses that slug, App Duplicator appends -2, -3 and so on, so shortcuts whose names match never share a bundle identifier or a default data folder."
+            detail: "Each shortcut's bundle identifier and default data folder are built from a slug of the name it is created with, and a rename keeps them. When another shortcut already uses that slug or its data folder, App Duplicator appends -2, -3 and so on, so shortcuts whose names match never share a bundle identifier or a default data folder."
         ),
         KnownLimitation(
             id: "export-replaces",
@@ -170,7 +170,7 @@ enum KnownLimitations {
         KnownLimitation(
             id: "erase-custom-folder-confirm",
             title: "Erase on quit asks before emptying a folder outside App Duplicator's data folder",
-            detail: "Erase on quit permanently deletes everything inside the shortcut's data folder each time the app quits; nothing goes to the Trash. A folder inside ~/Library/Application Support/App Duplicator/ needs no confirmation, any other folder needs you to confirm a warning first, and your home folder, folders outside it and top-level folders such as Desktop, Documents and Downloads are always refused. The erase runs only when the helper sees the app quit while no other copy of the shortcut is running, so a second copy, a logout, a restart or a helper quit from Activity Monitor can leave the data in place until the next time the app quits."
+            detail: "Erase on quit permanently deletes everything inside the shortcut's data folder each time the app quits; nothing goes to the Trash. A folder inside ~/Library/Application Support/App Duplicator/ needs no confirmation, any other folder needs you to confirm a warning first, and your home folder, folders outside it and top-level folders such as Desktop, Documents and Downloads are always refused. The erase runs only when the helper sees the app quit while no other copy of the shortcut is running, so a second copy, a logout, a restart or a helper quit from Activity Monitor can leave the data in place until the next time the app quits. The erase also needs a data folder marked for this shortcut: one renamed in 0.8.3 or earlier has a folder still marked for its old identifier, and Erase on quit is refused until you choose Repair… beside it. Repair refuses when it finds another shortcut that may use the folder, but it may not see one in a subfolder of a library folder, on a disk that is not connected or in a place macOS does not know about, so it asks you first. Quit the shortcut and any copy of it before a repair: Repair refuses while it finds one running, but one it cannot find could still empty the folder when it quits."
         ),
         KnownLimitation(
             id: "language-applelanguages",
