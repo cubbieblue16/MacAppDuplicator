@@ -446,4 +446,155 @@ has out "dry-run: spctl --assess --type execute -v" "dry run prints the app Gate
 has out "dry-run: codesign --verify --deep --strict" "dry run prints the app signature check"
 has out "com.mikekuta.MacAppDuplicator and version 9.9.9" "dry run prints the identifier and version check"
 
+# --- release.sh checks the build number, Sparkle's nested code and the update keys ---
+# A fixture repository with stand-in build-app.sh, make-dmg.sh, codesign and spctl, so a whole --skip-notarize run is
+# safe: nothing is built, signed or mounted. The stand-ins take the fault to inject from SIX_FAULT and SIX_BAD.
+SIX_APP="$T/sixapp/macOS App Duplicator.app"
+SIX_FEED="https://github.com/cubbieblue16/MacAppDuplicator/releases/latest/download/appcast.xml"
+SIX_KEY="$(head -c 32 /dev/zero | base64)"
+mkdir -p "$T/six/Tools" "$T/six/App" "$T/sign"
+cp Tools/release.sh "$T/six/Tools/release.sh"
+printf 'dist/\n' > "$T/six/.gitignore"
+cat > "$T/six/Tools/build-app.sh" <<'BUILD'
+#!/bin/sh
+echo "build-app $*" >> "$SIX_LOG"
+fw="$SIX_APP/Contents/Frameworks/Sparkle.framework"
+rm -rf "$SIX_APP"
+mkdir -p "$SIX_APP/Contents/Resources" "$fw/Versions/B/Updater.app"
+: > "$SIX_APP/Contents/Resources/Launcher"
+: > "$SIX_APP/Contents/Resources/WebShell"
+: > "$fw/Versions/B/Autoupdate"
+case "$SIX_FAULT" in
+    xpc-version) mkdir "$fw/Versions/B/XPCServices" ;;
+    xpc-link) ln -s Versions/Current/XPCServices "$fw/XPCServices" ;;
+    no-autoupdate) rm "$fw/Versions/B/Autoupdate" ;;
+esac
+plist="$SIX_APP/Contents/Info.plist"
+plutil -create xml1 "$plist"
+if [ "$SIX_FAULT" != "no-feed" ]; then plutil -insert SUFeedURL -string "$SIX_FEED_VALUE" "$plist"; fi
+if [ "$SIX_FAULT" != "no-key" ]; then plutil -insert SUPublicEDKey -string "$SIX_KEY_VALUE" "$plist"; fi
+echo "$SIX_APP"
+BUILD
+cat > "$T/six/Tools/make-dmg.sh" <<'DMG'
+#!/bin/sh
+echo "make-dmg $*" >> "$SIX_LOG"
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--output" ]; then mkdir -p dist && echo dmg > "$2"; fi
+    shift
+done
+DMG
+cat > "$T/sign/codesign" <<'SIGN'
+#!/bin/sh
+echo "codesign $*" >> "$SIX_LOG"
+[ "$1" = "-dvv" ] || exit 0
+timestamp="Timestamp=22 Dec 2026 at 09:00:00"
+flags="0x10000(runtime)"
+team="4NQ2UVJ4EZ"
+case "$2" in
+    *"$SIX_BAD")
+        case "$SIX_FAULT" in
+            timestamp) timestamp="Signed Time=22 Dec 2026 at 09:00:00" ;;
+            runtime) flags="0x2(adhoc)" ;;
+            team) team="0000000000" ;;
+        esac
+        ;;
+esac
+printf 'CodeDirectory v=20500 size=1 flags=%s hashes=1+0 location=embedded\n%s\nTeamIdentifier=%s\n' "$flags" "$timestamp" "$team" >&2
+SIGN
+printf '#!/bin/sh\nexit 0\n' > "$T/sign/spctl"
+chmod 755 "$T/six/Tools/build-app.sh" "$T/six/Tools/make-dmg.sh" "$T/sign/codesign" "$T/sign/spctl"
+
+# six_commit <build number>: commits the fixture's App/project.yml with that CURRENT_PROJECT_VERSION.
+six_commit() {
+    printf 'settings:\n  base:\n    CURRENT_PROJECT_VERSION: "%s"\n    MARKETING_VERSION: "9.8.7"\n' "$1" > "$T/six/App/project.yml"
+    tgit -C "$T/six" add -A
+    tgit -C "$T/six" commit -q --allow-empty -m "build $1"
+}
+
+# six_release <fault> <path suffix it applies to> [feed] [key]
+six_release() {
+    rm -rf "$T/six.log" "$T/six/dist" "$T/sixapp"
+    env PATH="$T/sign:$PATH" SIX_LOG="$T/six.log" SIX_APP="$SIX_APP" SIX_FAULT="$1" SIX_BAD="$2" \
+        SIX_FEED_VALUE="${3-$SIX_FEED}" SIX_KEY_VALUE="${4-$SIX_KEY}" \
+        "$T/six/Tools/release.sh" --identity "$TEST_ID" --skip-notarize
+}
+
+# six_refuses <what> <stderr text> <fault> <path suffix> [feed] [key]: exit 1, the reason, and no DMG.
+six_refuses() {
+    local what="$1" reason="$2"
+    shift 2
+    expect_exit 1 "release.sh refuses $what" six_release "$@"
+    has err "$reason" "release.sh names the problem: $what"
+    if [ -e "$T/six/dist/macOS-App-Duplicator-9.8.7.dmg" ]; then
+        fail "no DMG is made: $what"
+    else
+        ok "no DMG is made: $what"
+    fi
+}
+
+tgit -C "$T/six" init -q
+six_commit 42
+expect_exit 0 "release.sh passes a correct build with no v* tag" six_release none none
+has out "release: no v* tag yet" "release.sh says there is no tag to compare with"
+for label in "macOS App Duplicator.app" "Contents/Resources/Launcher" "Contents/Resources/WebShell" \
+    "Sparkle.framework/Autoupdate" "Sparkle.framework/Updater.app" "Sparkle.framework"; do
+    has out "release: signature ok: $label" "release.sh checks the signature of $label"
+done
+lacks out "TeamIdentifier" "release.sh prints no signature details"
+has out "release: no XPCServices in Sparkle.framework" "release.sh reports the XPC services check"
+has out "release: update feed address ok" "release.sh reports the feed check"
+has out "release: update public key ok" "release.sh reports the key check"
+if [ -s "$T/six/dist/SHA256SUMS" ]; then ok "a passing run reaches dist/SHA256SUMS"; else fail "a passing run reaches dist/SHA256SUMS"; fi
+
+# v1.10.0 is the newest tag by version order; v1.2.0 would win a plain text sort.
+six_commit 30
+tgit -C "$T/six" tag v1.2.0
+six_commit 41
+tgit -C "$T/six" tag v1.10.0
+six_commit 42
+expect_exit 0 "release.sh accepts a build number above the newest tag's" six_release none none
+has out "release: build number ok: 42 is greater than 41 at v1.10.0" "release.sh compares with the newest tag by version"
+six_commit 41
+six_refuses "an equal build number" "build number 41 is not greater than 41 at v1.10.0" none none
+if [ -e "$T/six.log" ]; then fail "an equal build number is refused before building"; else ok "an equal build number is refused before building"; fi
+six_commit 35
+six_refuses "a lower build number" "build number 35 is not greater than 41 at v1.10.0" none none
+if [ -e "$T/six.log" ]; then fail "a lower build number is refused before building"; else ok "a lower build number is refused before building"; fi
+
+# A dry run prints the new checks and runs none of them: the build number here would be refused.
+mkdir -p "$T/trap-six"
+for tool in codesign spctl plutil base64; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/trap.log"\nexit 1\n' "$tool" "$T" > "$T/trap-six/$tool"
+    chmod 755 "$T/trap-six/$tool"
+done
+rm -f "$T/trap.log"
+expect_exit 0 "release.sh --dry-run runs no new check" env PATH="$T/trap-six:$PATH" "$T/six/Tools/release.sh" --identity "$TEST_ID" --skip-notarize --dry-run
+if [ -e "$T/trap.log" ]; then fail "dry run calls no codesign, spctl, plutil or base64"; else ok "dry run calls no codesign, spctl, plutil or base64"; fi
+has out "dry-run: check CURRENT_PROJECT_VERSION (35) is greater than at the newest v* tag" "dry run prints the build number check"
+has out "hardened runtime flag, TeamIdentifier=4NQ2UVJ4EZ" "dry run prints the runtime and team checks"
+has out "Sparkle.framework/Versions/B/Autoupdate" "dry run lists Sparkle's nested code"
+has out "Sparkle.framework/Versions/B/Updater.app" "dry run lists Sparkle's updater app"
+has out "dry-run: check there is no XPCServices in" "dry run prints the XPC services check"
+has out "dry-run: check SUFeedURL is $SIX_FEED" "dry run prints the feed check"
+has out "dry-run: check SUPublicEDKey decodes to 32 bytes" "dry run prints the key check"
+
+six_commit 42
+six_refuses "Sparkle's versioned XPCServices" "XPCServices" xpc-version none
+six_refuses "the XPCServices link" "XPCServices" xpc-link none
+six_refuses "a missing Autoupdate" "Sparkle.framework/Autoupdate is missing" no-autoupdate none
+for part in "macOS App Duplicator.app:macOS App Duplicator.app" "Contents/Resources/Launcher:Resources/Launcher" \
+    "Contents/Resources/WebShell:Resources/WebShell" "Sparkle.framework/Autoupdate:B/Autoupdate" \
+    "Sparkle.framework/Updater.app:B/Updater.app" "Sparkle.framework:Frameworks/Sparkle.framework"; do
+    label="${part%%:*}"
+    suffix="${part#*:}"
+    six_refuses "a missing timestamp on $label" "$label has no secure timestamp" timestamp "$suffix"
+    six_refuses "a missing runtime flag on $label" "$label does not have the hardened runtime" runtime "$suffix"
+    six_refuses "another team on $label" "$label is not signed by team 4NQ2UVJ4EZ" team "$suffix"
+done
+six_refuses "another feed address" "SUFeedURL" none none "https://example.com/appcast.xml"
+six_refuses "a missing feed address" "SUFeedURL" no-feed none
+six_refuses "a missing public key" "SUPublicEDKey" no-key none
+six_refuses "a public key of 31 bytes" "SUPublicEDKey" none none "$SIX_FEED" "$(head -c 31 /dev/zero | base64)"
+six_refuses "a public key that is not base64" "SUPublicEDKey" none none "$SIX_FEED" "not a key"
+
 echo "PASS $N checks"

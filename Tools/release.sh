@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds, signs, notarizes and packages a macOS App Duplicator release into dist/.
 # Usage: Tools/release.sh --identity "Developer ID Application: <name> (<team>)" [--profile NAME] [--skip-notarize] [--allow-dirty] [--dry-run]
-# Order: clean-tree check, version, Release build with the identity (secure timestamps, no get-task-allow), signature
-# checks, notarize + staple the app, signed DMG, notarize + staple the DMG, Gatekeeper verdicts, dist/SHA256SUMS.
+# Order: clean-tree check, version, build number above the newest v* tag's, Release build with the identity (secure
+# timestamps, no get-task-allow), signature, Sparkle and update key checks, notarize + staple the app, signed DMG,
+# notarize + staple the DMG, Gatekeeper verdicts, dist/SHA256SUMS.
 # Never installs anything, never touches ~/Applications or /Applications, never pushes or tags.
 set -euo pipefail
 
@@ -10,10 +11,13 @@ usage() {
     cat <<'USAGE'
 Usage: Tools/release.sh --identity "Developer ID Application: <name> (<team>)" [--profile NAME] [--skip-notarize] [--allow-dirty] [--dry-run]
 
-Builds the Release configuration with the Developer ID identity, checks every signature for a
-secure timestamp and no get-task-allow entitlement, notarizes and staples the app, builds the
-signed DMG with Tools/make-dmg.sh, notarizes and staples the DMG, prints the Gatekeeper
-verdicts and writes dist/SHA256SUMS. Output: dist/macOS-App-Duplicator-<version>.dmg.
+Refuses a build number that is not above the newest v* tag's, builds the Release configuration
+with the Developer ID identity, checks the app, its helpers and Sparkle's nested code for a secure
+timestamp, the hardened runtime, team 4NQ2UVJ4EZ and no get-task-allow entitlement, checks that
+Sparkle has no XPCServices and that the update feed address and public key are right, notarizes
+and staples the app, builds the signed DMG with Tools/make-dmg.sh, notarizes and staples the DMG,
+prints the Gatekeeper verdicts and writes dist/SHA256SUMS.
+Output: dist/macOS-App-Duplicator-<version>.dmg.
 
 Options:
   --identity NAME   codesign identity, "Developer ID Application: <name> (<team>)" (required)
@@ -113,7 +117,7 @@ case "$IDENTITY" in
     *) usage_error "--identity must be a Developer ID Application identity (notarization rejects other certificates)" ;;
 esac
 
-for tool in git codesign spctl shasum; do
+for tool in git codesign spctl shasum plutil base64; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "error: $tool not found" >&2
         exit 69
@@ -154,14 +158,20 @@ echo "release: macOS App Duplicator $VERSION ($BUILD)"
 APP="$REPO/.build/DerivedData/Build/Products/Release/macOS App Duplicator.app"
 DMG_NAME="macOS-App-Duplicator-$VERSION.dmg"
 DMG="dist/$DMG_NAME"
+TEAM_ID="4NQ2UVJ4EZ"
+FEED_URL="https://github.com/cubbieblue16/MacAppDuplicator/releases/latest/download/appcast.xml"
 
 if [ "$DRY_RUN" = "1" ]; then
     if [ "$SKIP_NOTARIZE" = "0" ]; then
         show xcrun notarytool history --keychain-profile "$PROFILE"
     fi
+    echo "dry-run: check CURRENT_PROJECT_VERSION ($BUILD) is greater than at the newest v* tag"
     show Tools/build-app.sh --identity "$IDENTITY" --configuration Release
     show codesign --verify --deep --strict --verbose=2 "$APP"
-    echo "dry-run: check one Timestamp= line and no get-task-allow entitlement in: $APP, Contents/Resources/Launcher, Contents/Resources/WebShell"
+    echo "dry-run: check one Timestamp= line, the hardened runtime flag, TeamIdentifier=$TEAM_ID and no get-task-allow entitlement in: $APP, Contents/Resources/Launcher, Contents/Resources/WebShell, Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate, Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app, Contents/Frameworks/Sparkle.framework"
+    echo "dry-run: check there is no XPCServices in Contents/Frameworks/Sparkle.framework or its Versions/B"
+    echo "dry-run: check SUFeedURL is $FEED_URL"
+    echo "dry-run: check SUPublicEDKey decodes to 32 bytes"
     if [ "$SKIP_NOTARIZE" = "0" ]; then
         show Tools/notarize.sh "$APP" --profile "$PROFILE"
     else
@@ -190,6 +200,29 @@ if [ "$SKIP_NOTARIZE" = "0" ]; then
         profile_hint
         exit 69
     fi
+fi
+
+# Sparkle compares only CURRENT_PROJECT_VERSION, so it must be above the one the newest v* tag shipped.
+if ! TAGS="$(git tag --list 'v*' --sort=-v:refname)"; then
+    echo "error: git tag failed; the build number cannot be compared" >&2
+    exit 1
+fi
+NEWEST_TAG="${TAGS%%$'\n'*}"
+if [ -z "$NEWEST_TAG" ]; then
+    echo "release: no v* tag yet; the build number is not compared"
+else
+    PREVIOUS="$(git show "$NEWEST_TAG:App/project.yml" | grep -E 'CURRENT_PROJECT_VERSION:' | head -1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+    case "$PREVIOUS" in
+        "" | *[!0-9]*)
+            echo "error: could not read CURRENT_PROJECT_VERSION from App/project.yml at $NEWEST_TAG" >&2
+            exit 1
+            ;;
+    esac
+    if [ "$BUILD" -le "$PREVIOUS" ]; then
+        echo "error: build number $BUILD is not greater than $PREVIOUS at $NEWEST_TAG; raise CURRENT_PROJECT_VERSION in App/project.yml" >&2
+        exit 1
+    fi
+    echo "release: build number ok: $BUILD is greater than $PREVIOUS at $NEWEST_TAG"
 fi
 
 mkdir -p dist
@@ -221,17 +254,35 @@ if ! codesign --verify --deep --strict --verbose=2 "$APP"; then
     exit 1
 fi
 
-# check_signature <path> <label>: notarization needs a secure timestamp on every signature and no get-task-allow
-# entitlement; codesign -dvv prints "Timestamp=" for a secure timestamp and "Signed Time=" for a local clock time.
+# check_signature <path> <label>: notarization needs a secure timestamp and the hardened runtime on every signature
+# and no get-task-allow entitlement; codesign -dvv prints "Timestamp=" for a secure timestamp and "Signed Time=" for a
+# local clock time. Another team means a signature this build did not make, such as one Sparkle shipped with. Only the
+# verdict is printed, never the codesign output.
 check_signature() {
-    local path="$1" label="$2" info count entitlements
+    local path="$1" label="$2" info count flags entitlements
+    if [ ! -e "$path" ]; then
+        echo "error: $label is missing from the built app" >&2
+        exit 1
+    fi
     info="$(codesign -dvv "$path" 2>&1 || true)"
     count="$(printf '%s\n' "$info" | grep -c '^Timestamp=' || true)"
     if [ "$count" != "1" ]; then
         echo "error: $label has no secure timestamp (codesign -dvv shows no Timestamp= line); notarization would reject it" >&2
         exit 1
     fi
-    echo "release: secure timestamp ok: $label"
+    flags="$(printf '%s\n' "$info" | sed -n 's/^CodeDirectory .* flags=0x[0-9a-f]*(\([^)]*\)).*/\1/p')"
+    case ",$flags," in
+        *,runtime,*) ;;
+        *)
+            echo "error: $label does not have the hardened runtime; notarization would reject it" >&2
+            exit 1
+            ;;
+    esac
+    count="$(printf '%s\n' "$info" | grep -cx "TeamIdentifier=$TEAM_ID" || true)"
+    if [ "$count" != "1" ]; then
+        echo "error: $label is not signed by team $TEAM_ID" >&2
+        exit 1
+    fi
     entitlements="$(codesign -d --entitlements - "$path" 2>&1 || true)"
     case "$entitlements" in
         *get-task-allow*)
@@ -239,11 +290,49 @@ check_signature() {
             exit 1
             ;;
     esac
-    echo "release: no get-task-allow entitlement: $label"
+    echo "release: signature ok: $label"
 }
 check_signature "$APP" "macOS App Duplicator.app"
 check_signature "$APP/Contents/Resources/Launcher" "Contents/Resources/Launcher"
 check_signature "$APP/Contents/Resources/WebShell" "Contents/Resources/WebShell"
+
+# The app is not sandboxed, so Sparkle's XPC services must not ship. An incremental build can copy them back.
+SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
+for services in "$SPARKLE/XPCServices" "$SPARKLE/Versions/B/XPCServices"; do
+    if [ -e "$services" ] || [ -L "$services" ]; then
+        echo "error: Sparkle.framework still has ${services#"$SPARKLE/"}; build again from a clean .build/DerivedData" >&2
+        exit 1
+    fi
+done
+echo "release: no XPCServices in Sparkle.framework"
+check_signature "$SPARKLE/Versions/B/Autoupdate" "Sparkle.framework/Autoupdate"
+check_signature "$SPARKLE/Versions/B/Updater.app" "Sparkle.framework/Updater.app"
+check_signature "$SPARKLE" "Sparkle.framework"
+
+# info_value <key>: the string at that key in the built app's Info.plist, or nothing. plutil reports a missing key on
+# stdout, so its output counts only when it succeeds.
+info_value() {
+    local value
+    if value="$(plutil -extract "$1" raw -o - "$APP/Contents/Info.plist" 2>/dev/null)"; then
+        printf '%s' "$value"
+    fi
+}
+if [ "$(info_value SUFeedURL)" != "$FEED_URL" ]; then
+    echo "error: SUFeedURL in the built app is not $FEED_URL; installed copies would not find updates" >&2
+    exit 1
+fi
+echo "release: update feed address ok"
+PUBLIC_KEY="$(info_value SUPublicEDKey)"
+KEY_BYTES=0
+case "$PUBLIC_KEY" in
+    "" | *[!A-Za-z0-9+/=]*) ;;
+    *) KEY_BYTES="$(printf '%s' "$PUBLIC_KEY" | base64 --decode 2>/dev/null | wc -c | tr -d ' ' || true)" ;;
+esac
+if [ "$KEY_BYTES" != "32" ]; then
+    echo "error: SUPublicEDKey in the built app is missing or does not decode to 32 bytes; installed copies could not verify an update" >&2
+    exit 1
+fi
+echo "release: update public key ok"
 
 if [ "$SKIP_NOTARIZE" = "1" ]; then
     echo "warning: --skip-notarize: the app is not notarized, so Gatekeeper will reject it" >&2
