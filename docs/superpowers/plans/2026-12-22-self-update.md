@@ -174,17 +174,20 @@ the full app tests pass, and an interrupted build (stop your own `build-app.sh` 
 }
 
 @MainActor @Observable final class UpdateGate {
-    init(hasActiveWork: @escaping () -> Bool, hasOpenSheet: @escaping () -> Bool, terminate: @escaping () -> Void)
+    init(hasActiveWork: @escaping () -> Bool, hasOpenSheet: @escaping () -> Bool,
+         hasModalWindow: @escaping () -> Bool, terminate: @escaping () -> Void)   // and `settle`, the wait before looking again
+    static func forApp(watching work: WorkTracker, ...) -> UpdateGate   // the app's checks; windows and notification centre can be replaced
     private(set) var isWaitingToInstall: Bool
     func shouldPostpone(resume: @escaping () -> Void) -> Bool   // keeps `resume` when busy
     func updaterWillRelaunch()                                  // the next quit is the updater's
     func shouldCancelTermination() -> Bool                      // true only for the updater's quit during tracked work
+    func updaterDidAbort()                                      // drops the held install and the updater's quit
     func becameIdle()                                           // releases the held install, or repeats the updater's quit
 }
 ```
 
 - [ ] Write the tests of spec §8 for both types first.
-- [ ] `becameIdle()` does nothing while work or a sheet remains. Otherwise it calls a held `resume` once and clears it; with none held and an updater quit pending, it calls `terminate`.
+- [ ] `becameIdle()` does nothing while work, a sheet or a modal window remains. Otherwise it calls a held `resume` once and clears it; with none held and an updater quit pending, it calls `terminate`. While a modal window is up and an install or updater quit is pending, it looks again after the settle time, because nothing reports a panel closing.
 - [ ] Give `AppState` a `let work = WorkTracker()` and wrap the bodies of `rebuildAll`, `trustLegacyShortcuts`, `exportCopy`, `delete` and `removeWebData`. `delete` calls `removeWebData`, so nesting must count correctly. No other behaviour changes, `rebuildProgress` included.
 
 **Done when** the new tests and the full app tests pass, and `grep -nE 'try\?|@unchecked|nonisolated\(unsafe\)'` finds nothing in the new files.
@@ -229,15 +232,16 @@ extension AppUpdater: SPUUpdaterDelegate {
         gate.shouldPostpone(resume: installHandler)
     }
     func updaterWillRelaunchApplication(_ updater: SPUUpdater) { gate.updaterWillRelaunch() }
+    func updater(_ updater: SPUUpdater, didAbortWithError error: any Error) { gate.updaterDidAbort() }
     func allowedSystemProfileKeys(for updater: SPUUpdater) -> [String]? { [] }
 }
 ```
 
 - [ ] Add the six plist keys of spec §4.2 after `NSSupportsSuddenTermination`, with the public key from Task 2. Do not invent a placeholder: if the key is not there, stop.
 - [ ] Write `UpdateConfigurationTests` (reads `Bundle.main` in the test host) and `AppUpdaterTests` (disabled updater).
-- [ ] Create one gate and one updater in the app, enabled only when `!Self.isTestHost`; call `start()` in the existing `.task` next to `appState.library.start()`.
-- [ ] Wire idleness: `appState.work.onIdle` and `NSWindow.didEndSheetNotification` both lead to `gate.becameIdle()`. For the notification, call it on the next main-actor turn, since one sheet can open another. An open sheet is `NSApp.windows.contains { $0.attachedSheet != nil }`.
-- [ ] Add `AppDelegate` through `@NSApplicationDelegateAdaptor`: `applicationShouldTerminate` returns `.terminateCancel` when `gate.shouldCancelTermination()`, otherwise `.terminateNow`. Nothing else goes in it.
+- [ ] Create one gate (`UpdateGate.forApp`) and one updater in the app, enabled only when `!Self.isTestHost`. Outside the test host, hand both to `AppDelegate.prepareUpdates(gate:start:)`; the delegate attaches the gate and calls `start()` in `applicationDidFinishLaunching`, once.
+- [ ] Wire idleness (`UpdateGate.watch`): `work.onIdle` and `NSWindow.didEndSheetNotification` both lead to `gate.becameIdle()` after a short settle, since one sheet can open another. An open sheet is `NSApp.windows.contains { $0.attachedSheet != nil }`; a modal panel is `NSApp.modalWindow != nil`.
+- [ ] Add `AppDelegate` through `@NSApplicationDelegateAdaptor`: `applicationShouldTerminate` returns `.terminateCancel` when `gate.shouldCancelTermination()`, otherwise `.terminateNow`. Besides that it only attaches the gate and starts the updater at launch.
 - [ ] App menu: Check for Updates… first in `CommandGroup(after: .appInfo)`, disabled unless `canCheckForUpdates`. Help menu: rename the existing item to App Duplicator Releases; it keeps opening `ReleaseLinks.latestRelease`.
 - [ ] Settings: an Updates tab with the wording of spec §3.2. The toggle's state is seeded from `automaticallyChecks` when the tab appears and written only in `.onChange`.
 - [ ] Sidebar: the waiting banner of spec §3.3 in the existing bottom inset, without hiding the earlier-shortcuts banner.
@@ -299,12 +303,12 @@ xcrun swift Tools/verify-appcast.swift --appcast <xml> --dmg <dmg> --public-key 
 
 Exit 0 prints one line `appcast: ok <version> (<build>)`. A failed check exits 1 with one line that names it; bad arguments exit 64.
 
-- [ ] `verify-appcast.swift`: the five rules of spec §6.4, with `XMLDocument` and `Curve25519.Signing.PublicKey`. Read the version from the `sparkle:version` element, or from the enclosure attribute if the element is absent.
-- [ ] `make-appcast.sh`: spec §6.3. `--fetch-previous`, `--previous` and `--first` are mutually exclusive and one is required. `--first` exits 1 if the live feed answers 200. Refuse notes that are empty. Write `dist/appcast.xml` only after verification, through a temporary file and `mv`. If the tools are missing, exit 69 and say to run `Tools/build-app.sh`.
-- [ ] `publish-release.sh`: required `--appcast`, step 5 of spec §6.5, both files and `--latest` in the one `gh release create`, then the comparison after publishing. Update the test that asserts the exact `gh` command.
+- [ ] `verify-appcast.swift`: the five rules of spec §6.4 (with `--previous`, every older item is kept unchanged), with `XMLDocument` and `Curve25519.Signing.PublicKey`. Read the version from the `sparkle:version` element, or from the enclosure attribute if the element is absent.
+- [ ] `make-appcast.sh`: spec §6.3. `--fetch-previous`, `--previous` and `--first` are mutually exclusive and one is required. `--first` exits 1 unless the live feed answers 404 and no published release has a feed. A changed signing key is refused without `--rotate-key` (`Tools/update-checks.sh`), and `generate_appcast` gets `--maximum-versions 0`. Refuse notes that are empty. Write `dist/appcast.xml` only after verification, through a temporary file and `mv`. If the tools are missing, exit 69 and say to run `Tools/build-app.sh`.
+- [ ] `publish-release.sh`: required `--appcast`, steps 5 and 6 of spec §6.5 against the live feed, which it fetches itself, both files and `--latest` in the one `gh release create`, then the comparison after publishing, which `--verify-only` repeats. Update the test that asserts the exact `gh` command.
 - [ ] Test the checker with a CryptoKit key made during the test and never written outside its temporary folder. One optional test runs the real `generate_appcast` with `--ed-key-file` if the tool is present; it prints a skip line if not. Remove `~/Library/Caches/Sparkle_generate_appcast` only if the test created it.
 
-**Done when** the test script covers: good feed; unsigned item; signature by another key; wrong length; wrong URL; build not higher than the previous feed; a download error with `--fetch-previous` (must fail, not start an empty feed); `--first` with a live feed; missing `--appcast`; a feed that does not match the DMG stops before the push. Dry runs of both scripts use no network, keychain or disk image.
+**Done when** the test script covers: good feed; unsigned item; signature by another key; wrong length; wrong URL; build not higher than the previous feed; a download error with `--fetch-previous` (must fail, not start an empty feed); `--first` with a live feed; a changed signing key with and without `--rotate-key`; an older item missing from the feed; missing `--appcast`; a feed that does not match the DMG stops before the push. Dry runs of both scripts use no network, keychain or disk image.
 
 ---
 

@@ -121,10 +121,10 @@ Under `info.properties` in `App/project.yml`:
 Three small types in `App/Sources/Services/`, all `@MainActor`:
 
 - **`WorkTracker`** counts work that must not be cut off: `run(_:)` wraps an async operation, `isBusy` is true while any is running, and `onIdle` fires when the last one ends.
-- **`UpdateGate`** holds the decisions, with no Sparkle import, so it can be unit tested: may the install go ahead now, keep the resume block if not, release it once when the app becomes idle, and answer whether a quit is the updater's.
+- **`UpdateGate`** holds the decisions, with no Sparkle import, so it can be unit tested: may the install go ahead now, keep the resume block if not, release it once when the app becomes idle, answer whether a quit is the updater's, and forget both when the update is aborted. `UpdateGate.forApp(watching:)` builds the app's gate, with the checks for sheets and modal panels, and watches for work and sheets ending. Tests pass it their own windows and notification centre.
 - **`AppUpdater`** (`@Observable`, `NSObject`, `SPUUpdaterDelegate`) owns `SPUStandardUpdaterController`. It exposes `canCheckForUpdates`, `automaticallyChecks`, `isWaitingToInstall`, `start()` and `checkForUpdates()`.
 
-`MacAppDuplicatorApp` owns one `AppUpdater` in `@State`, creates it with `startingUpdater: false`, and calls `start()` from the same `.task` that starts the library. A version of this wiring compiled under Swift 6 complete concurrency checking with no warnings, `@preconcurrency` or `nonisolated` (Checked). `canCheckForUpdates` is copied from Sparkle's key-value publisher, which delivers on the main thread, with `MainActor.assumeIsolated`.
+`MacAppDuplicatorApp` owns one `AppUpdater` in `@State`, created with `startingUpdater: false`, and hands the gate and the updater's `start()` to `AppDelegate`. The delegate attaches the gate and calls `start()` in `applicationDidFinishLaunching`, once, so it does not depend on the main window appearing. The test host hands it nothing. A version of this wiring compiled under Swift 6 complete concurrency checking with no warnings, `@preconcurrency` or `nonisolated` (Checked). `canCheckForUpdates` is copied from Sparkle's key-value publisher, which delivers on the main thread, with `MainActor.assumeIsolated`.
 
 The Settings toggle reads `updater.automaticallyChecksForUpdates` and writes it only when the user moves it. Sparkle stores the value itself. The app keeps no second copy, since two copies would drift.
 
@@ -137,7 +137,7 @@ The Settings toggle reads `updater.automaticallyChecksForUpdates` and writes it 
 The Known Limitations entry `updates-manual` keeps its place and its id (the count stays 37) and becomes:
 
 - Title: "Updates are installed only when you ask"
-- Detail: "App Duplicator looks for a newer version of itself when you choose Check for Updates…, or once a day if you turn that on in Settings > Updates. It never installs one by itself. It has to be in a folder you can write to, such as Applications; it cannot update itself while running from the disk image. Updating keeps your shortcuts and settings. It does not rebuild your shortcuts."
+- Detail: "App Duplicator looks for a newer version of itself when you choose Check for Updates…, or once a day if you turn that on in Settings > Updates. It never installs one by itself. It has to be in a folder you can write to, such as Applications; it cannot update itself while running from the disk image. Updating keeps your shortcuts and settings. It does not rebuild your shortcuts. An update you accept waits until running work, such as Rebuild All, an export or a deletion, has finished and open sheets and file panels are closed. Unsaved changes in the shortcut editor are not protected: save them first, or they are lost when the app relaunches, as they are when you quit."
 
 The main design document changes where it says the opposite: §2 "Offline by default", the "Sparkle deferred" line in §7, the release bullet in §9 and the matching text in §11.
 
@@ -159,12 +159,18 @@ Rebuild All suggests a rebuild only when `ShortcutConfig.currentEngineVersion` i
 
 Writing one shortcut is atomic and runs on the main thread, so a quit cannot land in the middle of it. The longer operations run in the background: Rebuild All, trusting earlier shortcuts, exporting a copy, deleting with data, and removing web data. Being cut off there would leave a job half done.
 
-Open sheets are a second case. AppKit refuses to quit an app while a sheet with the default setting is open, without asking the app's delegate (Source: `preventsApplicationTerminationWhenModal` in `NSWindow.h`). An update started with the New Shortcut wizard open would therefore seem to do nothing.
+Open sheets and modal panels are a second case, for two reasons:
 
-The rule: **busy** means a tracked operation is running or any window has an attached sheet.
+- AppKit refuses to quit an app while a sheet with the default setting is open, without asking the app's delegate (Source: `preventsApplicationTerminationWhenModal` in `NSWindow.h`). An update started with the New Shortcut wizard open would therefore seem to do nothing.
+- The app's "Choose…" file panels run with `runModal()`. That attaches no sheet and the main actor keeps running, so an install could start under one. A quit that arrives then is dropped without asking the delegate, and is not sent again when the panel closes (Checked with a small AppKit program).
 
-1. When the user confirms the install, Sparkle calls `updater(_:shouldPostponeRelaunchForUpdate:untilInvokingBlock:)`. If busy, the gate keeps the block and shows the banner. When the last operation ends or the last sheet closes (`NSWindow.didEndSheetNotification`), it calls the block once.
-2. Sparkle asks that only once per update (Source), so work that starts in the short time before the quit needs a backstop. `updaterWillRelaunchApplication` marks the coming quit as the updater's. While that mark is set and a tracked operation runs, the app delegate's `applicationShouldTerminate` answers `.terminateCancel`, and the gate calls `NSApp.terminate(nil)` when the app is idle. Sparkle's installer waits for the app to exit, however long that takes, so a delayed quit does not break the update (Source).
+The rule: **busy** means a tracked operation is running, any window has an attached sheet, or a modal window is up (`NSApp.modalWindow`).
+
+1. When the user confirms the install, Sparkle calls `updater(_:shouldPostponeRelaunchForUpdate:untilInvokingBlock:)`. If busy, the gate keeps the block and shows the banner. When the last operation ends or the last sheet closes (`NSWindow.didEndSheetNotification`), it looks again half a second later and calls the block once. No notification arrives when a panel closes, so while a modal window is up and an install or the updater's quit is pending, the gate keeps looking at the same interval. With nothing pending it does not poll. Until the block runs, Sparkle's update window stays open and its Install button does nothing more.
+2. Sparkle asks that only once per update (Source), so work that starts in the short time before the quit needs a backstop. `updaterWillRelaunchApplication` marks the coming quit as the updater's. While that mark is set and a tracked operation runs, the app delegate's `applicationShouldTerminate` answers `.terminateCancel`, and the gate calls `NSApp.terminate(nil)` when the app is idle (no work, sheet or modal window). Sparkle's installer waits for the app to exit, however long that takes, so a delayed quit does not break the update (Source).
+3. `updater(_:didAbortWithError:)` drops a held install and the mark, so that a failed update cannot quit the app later. Sparkle calls it when an update session ends with an error, "no update found" and a cancelled authorisation included (Source: `SPUUpdater.m`).
+
+One narrow case remains: a panel opened after `updaterWillRelaunchApplication` but before the quit arrives drops the quit, and the gate then repeats it only at the next end of work or of a sheet.
 
 `.terminateLater` is not used, because it runs a modal loop while the work being waited for also needs the main thread. An ordinary Quit behaves exactly as it does today.
 
@@ -201,24 +207,29 @@ The dry run prints the new checks. The verdict steps at the end do not change.
 
 ```
 Tools/make-appcast.sh <dmg> --notes <file> (--previous <appcast.xml> | --fetch-previous | --first)
-                      [--account mac-app-duplicator] [--ed-key-file <file>] [--output dist/appcast.xml] [--dry-run]
+                      [--account mac-app-duplicator] [--ed-key-file <file>] [--output dist/appcast.xml]
+                      [--rotate-key] [--dry-run]
 ```
 
-1. Read the version, build and bundle identifier from the app inside the DMG, mounted read-only.
-2. Get the previous feed. `--fetch-previous` downloads it from `SUFeedURL`, and a failed download is an error. Only `--first` starts an empty feed, so a network fault can never silently drop the history. `--first` is refused if a feed is already published.
-3. In a new temporary folder put exactly three files: the DMG, the notes with the DMG's base name and `.md`, and the previous `appcast.xml`. The tool rewrites the link of every archive it finds there, so older DMGs must not be present.
-4. Run:
+1. Remove a feed left at the output path by an earlier run (not the `--previous` file), so that it cannot stand in for this run.
+2. From the app inside the DMG, mounted read-only, read and check the bundle identifier, the version (digits and dots), the build (a number), `SUFeedURL` and `SUPublicEDKey`. The DMG's file name may hold only letters, digits and `. _ + -`, because GitHub renames other characters.
+3. Get the previous feed. `--fetch-previous` downloads it from `SUFeedURL`, and a failed download is an error. Only `--first` starts an empty feed, so a network fault can never silently drop the history. `--first` is refused unless that address answers 404 **and** no published (non-draft) release has an `appcast.xml`, which it asks `gh`.
+4. **Signing key** (`Tools/update-checks.sh`): refuse an app whose `SUPublicEDKey` differs from the one in `App/project.yml` at the newest other `v*` tag that has a key, or at the newest release listed in the previous feed that has one. `--rotate-key` accepts the change. With no tag holding a key, this is the first release with one.
+5. In a new temporary folder put exactly three files: the DMG, the notes with the DMG's base name and `.md`, and the previous `appcast.xml`. The tool rewrites the link of every archive it finds there, so older DMGs must not be present.
+6. Run:
 
 ```
 .build/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast \
-  --account mac-app-duplicator --embed-release-notes --maximum-deltas 0 \
+  --account mac-app-duplicator --embed-release-notes --maximum-deltas 0 --maximum-versions 0 \
   --download-url-prefix https://github.com/cubbieblue16/MacAppDuplicator/releases/download/v<version>/ \
   --link https://github.com/cubbieblue16/MacAppDuplicator <folder>
 ```
 
-5. Check the result with `Tools/verify-appcast.swift` (§6.4), then write `dist/appcast.xml`.
+`--maximum-versions 0` keeps every older release in the feed; the default keeps three.
 
-A two-release run with a throwaway key and DMGs kept the older item with its own link, signature and notes, and put the new one first (Checked). `generate_appcast` also succeeds in two cases that would break updates (Checked), which is why step 5 is required:
+7. Check the result with `Tools/verify-appcast.swift` (§6.4), then write `dist/appcast.xml`.
+
+A two-release run with a throwaway key and DMGs kept the older item with its own link, signature and notes, and put the new one first (Checked). `generate_appcast` also succeeds in two cases that would break updates (Checked), which is why step 7 is required:
 
 - **Wrong signing key:** it prints a warning, exits 0 and writes the item with no signature.
 - **Build number not increased:** it exits 0 and overwrites the previous release's link.
@@ -232,30 +243,39 @@ A small CryptoKit and Foundation script, run with `xcrun swift`, that needs no p
 - exactly one item has this build, and no item has a higher one;
 - its short version, enclosure URL and length are right;
 - its `sparkle:edSignature` verifies over the DMG's bytes with the given public key;
-- with `--previous <file>`, the new build is higher than every build in that feed;
+- with `--previous <file>`, the new build is higher than every build in that feed, and every one of those is still there exactly once, with the same enclosure URL, length and signature;
 - every enclosure URL in the feed is an `https://github.com/cubbieblue16/MacAppDuplicator/releases/download/` URL.
 
 `make-appcast.sh` and `publish-release.sh` both use it, with the public key read from the app inside the DMG.
 
 ### 6.5 `publish-release.sh`, including TOOLS-1
 
-It gains a required `--appcast <file>`, whose name must be `appcast.xml`. Today it publishes any file it is given. **TOOLS-1: it must refuse a DMG that is not notarized, stapled and accepted by Gatekeeper.** All of these run before the tag is pushed, and there is no option to skip them:
+```
+Tools/publish-release.sh <tag> <dmg> --notes <file> --appcast <appcast.xml> [--title <title>]
+                         [--rotate-key] [--dry-run]
+Tools/publish-release.sh <tag> <dmg> --appcast <appcast.xml> --verify-only [--dry-run]
+```
+
+It gains a required `--appcast <file>`, whose name must be `appcast.xml`. The DMG must be named `macOS-App-Duplicator-<tag without the v>.dmg`. Before this change it published any file it was given. **TOOLS-1: it must refuse a DMG that is not notarized, stapled and accepted by Gatekeeper.** All of these run before the tag is pushed, and there is no option to skip them (`--rotate-key` relaxes only check 5):
 
 1. `xcrun stapler validate <dmg>`
-2. `spctl --assess --type open --context context:primary-signature -v <dmg>`
-3. Mount read-only, then on the app inside: `xcrun stapler validate`, `spctl --assess --type execute -v`, and `codesign --verify --deep --strict`
-4. The app's bundle identifier is `com.mikekuta.MacAppDuplicator`, and its version equals the tag without the `v`
-5. `verify-appcast.swift` passes, with the expected URL built from the tag and the DMG's file name
+2. `spctl --assess --type open --context context:primary-signature -v <dmg>`, and `codesign --verify <dmg>`
+3. Mount read-only; there is exactly one `.app`, not a symbolic link. On it: `xcrun stapler validate`, `spctl --assess --type execute -v`, and `codesign --verify --deep --strict`. The DMG and the app are signed by team `4NQ2UVJ4EZ`
+4. The app's bundle identifier is `com.mikekuta.MacAppDuplicator`, its version equals the tag without the `v`, its `SUFeedURL` is the expected address, and it has a numeric build and a `SUPublicEDKey`
+5. The signing key check of §6.3 step 4, against the feed published now. It also refuses when that feed lists a release whose tag is not in this repository
+6. `verify-appcast.swift` passes, with the expected URL built from the tag and the DMG's file name, and with the published feed as `--previous`
 
-The volume is unmounted on every exit. Then the tag is pushed and `gh release create` receives the DMG and `appcast.xml` in one command, with `--latest`. `gh` makes a draft, uploads both files and only then publishes (its own help text), so users never see a release with one of them missing. A release without the feed would break updates for everyone from the moment it became latest.
+For checks 5 and 6 the script fetches the published feed from `SUFeedURL` itself. A 404 is accepted only if no published release, prereleases not counted, has an `appcast.xml`; any other answer but 200 is an error.
 
-After publishing, the script downloads the feed from `SUFeedURL` and the DMG from the feed's link and compares SHA-256 with the local files. A mismatch exits 1 with instructions.
+The volume is unmounted on every exit. Then the tag is pushed and `gh release create` receives the DMG and `appcast.xml` in one command, with `--latest`. `gh` makes a draft, uploads both files and only then publishes (its own help text), so users never see a release with one of them missing. A release without the feed would break updates for everyone from the moment it became latest. If `gh release create` fails, the script says how to tell a published release, a draft and nothing apart.
+
+After publishing, the script downloads the feed from `SUFeedURL` and the DMG from the feed's link and compares SHA-256 with the local files. A mismatch exits 1 with instructions. `--verify-only` repeats just this comparison and publishes nothing.
 
 **Standing rule:** every release marked latest must carry `appcast.xml`. A release made by hand on the GitHub website breaks it.
 
 ### 6.6 A bad release
 
-Do not delete it and hope. Users who already installed it cannot go back, because Sparkle never offers a lower build number. Publish a fix with a higher build number. To stop further installs in the meantime, mark the bad release as a prerelease on GitHub: GitHub's "latest" should then fall back to the release before it, with its own feed, and other users are told they are up to date. Confirm that the Latest badge moved.
+Do not delete it and hope. Users who already installed it cannot go back, because Sparkle never offers a lower build number. Publish a fix with a higher build number. To stop further installs in the meantime, mark the bad release as a prerelease on GitHub: GitHub's "latest" should then fall back to the release before it, with its own feed, and other users are told they are up to date. Confirm that the Latest badge moved. The next feed is built from the one then published, so it does not list the withdrawn release, and `release.sh` still requires a build number above the withdrawn one while its tag exists.
 
 ## 7. Security
 
@@ -293,7 +313,7 @@ Attach that file to an entry in the password manager, save the entry's copy back
 
 ### 7.4 Losing or replacing the key
 
-- **Lost, no backup:** create a new key under a new account name, put its public key in `project.yml`, and release normally with the same Developer ID certificate. Installed copies accept the DMG by its Developer ID signature, then use the new key (Source).
+- **Lost, no backup:** create a new key under a new account name, put its public key in `project.yml`, and release with the same Developer ID certificate, passing `--account <new name>` to `make-appcast.sh` and `--rotate-key` to both `make-appcast.sh` and `publish-release.sh`, which otherwise refuse the changed key (§6.3 step 4). Installed copies accept the DMG by its Developer ID signature, then use the new key (Source).
 - **Stolen:** do the same at once. Copies that have not updated still trust the old key, so secure the GitHub account first.
 - **Never change the key and the Developer ID certificate in the same release.** Nothing would then link the new version to the old one, and every installed copy would need a manual download.
 - **Certificate renewal** in the same team is expected to work because Sparkle's pre-check compares teams (Source). Still, renew it in a release that keeps the update key.
@@ -301,11 +321,13 @@ Attach that file to an entry in the password manager, save the entry's copy back
 ## 8. Unit and script tests
 
 - `WorkTrackerTests`: nested and overlapping work, a throwing operation still ends its count, `onIdle` fires once.
-- `UpdateGateTests`: idle means no delay; busy keeps the block and calls it exactly once; an open sheet counts as busy; work that starts after the block ran cancels only a quit marked as the updater's; an ordinary quit is never affected.
+- `UpdateGateTests`: idle means no delay; busy keeps the block and calls it exactly once; an open sheet counts as busy, and so does a modal window, which is re-checked until it closes and only while something is pending; work that starts after the block ran cancels only a quit marked as the updater's; an ordinary quit is never affected; an abort drops the held block and the mark.
+- `AppDelegateTests`: the gate built by `UpdateGate.forApp`, with a real `WorkTracker` and stand-in windows, attached by the real `AppDelegate` at launch; the updater is started once.
+- `AppUpdaterTests` also asserts the four delegate selectors Sparkle looks for.
 - `AppUpdaterTests`: a disabled updater reports `canCheckForUpdates == false`, ignores every call and writes no `SU*` preference.
 - `UpdateConfigurationTests`: reads the test host's Info.plist and asserts every value in §4.2 and that the two XPC keys are absent.
 - `KnownLimitationsTests` and `ReleaseLinksTests` follow the new wording.
-- `Tools/tests/release-scripts.sh`: refusals for each check in §6.2 to §6.5 using stand-in tools; the feed checker against a throwaway key (good, unsigned, wrong key, wrong length, wrong URL, build not increased); dry runs still run no build, signing, notary, disk-image or network tool.
+- `Tools/tests/release-scripts.sh`: refusals for each check in §6.2 to §6.5 using stand-in tools; the feed checker against a throwaway key (good, unsigned, wrong key, wrong length, wrong URL, build not increased, an older item dropped or changed); dry runs still run no build, signing, notary, disk-image or network tool.
 
 ## 9. Update tests with the real installer
 
